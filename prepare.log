@@ -1,0 +1,93 @@
+> victory.exe warm
+[2m2026-12-01T03:54:55.118497Z[0m [32m INFO[0m [2mvictory_gpu::host[0m[2m:[0m host device on the card with the most memory of its own (VICTORY_ADAPTER names another) [3madapter[0m[2m=[0mNVIDIA GeForce RTX 3080 Ti [3mown_memory_mb[0m[2m=[0m12084
+[2m2026-12-01T03:54:55.118661Z[0m [32m INFO[0m [2mvictory_gpu::tdr[0m[2m:[0m GPU timeout detection (TdrLevel, TdrDelay, TdrDdiDelay) [3mlevel[0m[2m=[0mdefault [3mdelay[0m[2m=[0mdefault [3mddi_delay[0m[2m=[0mdefault
+[2m2026-12-01T03:54:55.119482Z[0m [32m INFO[0m [2mvictory_gpu::pipeline::samplers[0m[2m:[0m static samplers made in the order of the cache's list [3msamplers[0m[2m=[0m28
+[2m2026-12-01T03:54:55.119503Z[0m [32m INFO[0m [2mvictory_gpu::host[0m[2m:[0m host wave lanes [3mmin[0m[2m=[0m32 [3mmax[0m[2m=[0m32
+[2m2026-12-01T03:54:55.140903Z[0m [32m INFO[0m [2mvictory_gpu::host[0m[2m:[0m host D3D12 device ready [3msoftware[0m[2m=[0mfalse
+[2m2026-12-01T03:54:55.141005Z[0m [32m INFO[0m [2mvictory_gpu::descriptor::host[0m[2m:[0m host view heaps hold 1000000 views; view indices are clamped to the null slot at the end from the first shader on [3mviews[0m[2m=[0m1000000 [3mraw_twins[0m[2m=[0mfalse
+[2m2026-12-01T03:54:55.141044Z[0m [32m INFO[0m [2mvictory_gpu::shader_cache[0m[2m:[0m VICTORY_EARLY_DEPTH=1: pixel programs whose console code tests depth before them get the host's early depth-stencil test
+83565 pipelines known, 66 made before (442f8b772381a740), 0 bad; 83499 to make, 5 processes
+1000 of 83499, 121 s
+2000 of 83499, 234 s
+3000 of 83499, 285 s
+4000 of 83499, 338 s
+5000 of 83499, 392 s
+6000 of 83499, 445 s
+7000 of 83499, 493 s
+8000 of 83499, 545 s
+9000 of 83499, 592 s
+10000 of 83499, 634 s
+11000 of 83499, 680 s
+12000 of 83499, 727 s
+13000 of 83499, 779 s
+14000 of 83499, 831 s
+15000 of 83499, 878 s
+16000 of 83499, 923 s
+17000 of 83499, 973 s
+18000 of 83499, 1024 s
+19000 of 83499, 1067 s
+20000 of 83499, 1115 s
+21000 of 83499, 1154 s
+22000 of 83499, 1200 s
+23000 of 83499, 1246 s
+24000 of 83499, 1289 s
+25000 of 83499, 1326 s
+26000 of 83499, 1367 s
+27000 of 83499, 1415 s
+28000 of 83499, 1460 s
+29000 of 83499, 1503 s
+30000 of 83499, 1545 s
+31000 of 83499, 1584 s
+32000 of 83499, 1625 s
+33000 of 83499, 1663 s
+34000 of 83499, 1697 s
+35000 of 83499, 1741 s
+36000 of 83499, 1789 s
+37000 of 83499, 1830 s
+38000 of 83499, 1874 s
+39000 of 83499, 1916 s
+40000 of 83499, 1955 s
+41000 of 83499, 1997 s
+42000 of 83499, 2032 s
+43000 of 83499, 2073 s
+44000 of 83499, 2115 s
+45000 of 83499, 2157 s
+46000 of 83499, 2203 s
+47000 of 83499, 2237 s
+48000 of 83499, 2276 s
+49000 of 83499, 2314 s
+50000 of 83499, 2354 s
+51000 of 83499, 2391 s
+52000 of 83499, 2431 s
+53000 of 83499, 2469 s
+54000 of 83499, 2507 s
+55000 of 83499, 2551 s
+56000 of 83499, 2589 s
+57000 of 83499, 2623 s
+58000 of 83499, 2659 s
+59000 of 83499, 2709 s
+60000 of 83499, 2756 s
+61000 of 83499, 2799 s
+62000 of 83499, 2848 s
+63000 of 83499, 2879 s
+64000 of 83499, 2924 s
+65000 of 83499, 2962 s
+66000 of 83499, 3005 s
+67000 of 83499, 3040 s
+68000 of 83499, 3080 s
+69000 of 83499, 3125 s
+70000 of 83499, 3163 s
+71000 of 83499, 3212 s
+72000 of 83499, 3251 s
+73000 of 83499, 3293 s
+74000 of 83499, 3340 s
+75000 of 83499, 3377 s
+76000 of 83499, 3417 s
+77000 of 83499, 3458 s
+78000 of 83499, 3505 s
+79000 of 83499, 3545 s
+80000 of 83499, 3582 s
+81000 of 83499, 3625 s
+82000 of 83499, 3660 s
+83000 of 83499, 3702 s
+83499 made in 3725 s (22 have no host pipeline, 0 ended their process); ms each: median 1.9, p90 540.8, p99 3836.6, most 25798, sum 17568 s
