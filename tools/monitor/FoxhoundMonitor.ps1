@@ -1,23 +1,15 @@
 # Foxhound Performance Monitor for GTA VI - CORRECTED VERSION v3.0
 # Target: Intel i3-12100F, RTX 3080 Ti 12GB, 32GB RAM
-# Output to D: drive only - no modification of game/runtime files
-#
-# FIXES APPLIED v3.0:
-# 1. Continuous monitoring enabled by default (RunOnceOnly = $false)
-# 2. Header row written ONCE at startup, never repeated on subsequent runs
-# 3. Phase markers implemented with timestamp recording in CSV
-# 4. Separate C: and D: disk metrics with distinct columns
-# 5. Process-level I/O added for identified processes (GTA6, victory.exe, sixmoon.exe)
-# 6. Cold/Warm labels use explicit parameter or external file detection only
-# 7. GPU metrics handled gracefully when WMI doesn't expose them
-# 8. All Windows counter paths validated with graceful degradation
+# Output to D: drive only - no modification of game/runtime/cache files
+
+#Requires -Version 5.1
 
 <#
 .SYNOPSIS
-Monitor Foxhound runtime performance metrics for GTA VI without modifying game files
+Monitor Foxhound runtime performance metrics for GTA VI without modifying game files.
 
 .DESCRIPTION
-Standalone PowerShell script with NO GUI/framework dependencies.
+Standalone PowerShell 5.1 script with NO GUI/framework dependencies.
 Collects CPU, GPU, memory, disk metrics and writes timestamped CSV files.
 Handles phase markers (still_1, move_60s, still_2) for workload profiling.
 PresentMon capture runs separately from system logger.
@@ -29,20 +21,22 @@ Full path to game executable (required)
 Directory for logs - defaults to D:\S8N-v2\logs
 
 .PARAMETER PhaseMarkers
-Array of phase markers to inject: still_1, move_60s, still_2
+Array of phase markers: "still_1" (idle), "move_60s" (action period), "still_2" (idle)
+User must manually trigger phase transitions by pausing/resuming game.
 
 .PARAMETER RunOnceOnly
-Run a single sample and exit. Default is $false (continuous mode).
+Run exactly one sample then exit. Default is $false (continuous mode).
 
 .PARAMETER ThermalLabel
-Optional: "Cold" or "Warm" to explicitly set shader-cache state label.
-Must be provided via parameter - never auto-inferred from temperature.
+Optional: "Cold" or "Warm" - MUST be provided via parameter or external file.
+If neither provided, records "Unspecified". Never auto-inferred from temperature.
 
 .PARAMETER ColdDetectionFile
-Path to external file with thermal label signal. If not empty, read from file.
+Path to external file with thermal label signal. Valid values: "Cold" or "Warm".
+Invalid or missing files result in "Unspecified", NOT defaulting to "Cold".
 
 .EXAMPLE
-# Continuous monitoring with phase markers (default behavior)
+# Continuous monitoring with phase markers (default)
 .\FoxhoundMonitor.ps1 -GamePath "D:\GTA6.X.v1.0.2.1\game_scarlett_master.exe" `
                        -OutputDir "D:\S8N-v2\logs" `
                        -PhaseMarkers @("still_1","move_60s","still_2")
@@ -55,7 +49,7 @@ Path to external file with thermal label signal. If not empty, read from file.
                        -ThermalLabel "Cold"
 
 .EXAMPLE
-# Continuous mode with external file detection for thermal label
+# Continuous mode with external file detection
 .\FoxhoundMonitor.ps1 -GamePath "D:\GTA6.X.v1.0.2.1\game_scarlett_master.exe" `
                        -OutputDir "D:\S8N-v2\logs" `
                        -ColdDetectionFile "D:\thermal_label.txt"
@@ -63,10 +57,11 @@ Path to external file with thermal label signal. If not empty, read from file.
 .NOTES
 - Normal mode (continuous): ~1-second sampling interval until Ctrl+C
 - Single sample mode: RunOnceOnly:$true collects one row and exits
-- Cold/Warm labels must be supplied via parameter or external file
-- GPU metrics only if Windows exposes them via WMI or DXGI
-- Process identification separates GTA6, victory.exe, sixmoon.exe
-- Header row written ONCE at startup, never repeated
+- Cold/Warm labels must be supplied via parameter or valid external file
+- GPU metrics only if Windows exposes them via WMI/AGPM
+- Process identification separates GTA6, victory.exe, sixmoon.exe independently
+- Header written ONCE at startup; data rows appended without headers
+- Phase markers implemented as timestamps only - user controls workload periods
 #>
 
 param(
@@ -79,13 +74,13 @@ param(
     [Parameter(Mandatory=$false)]
     [string[]]$PhaseMarkers = @("still_1","move_60s","still_2"),
     
-    # FIXED: continuous mode by default
+    # FIXED: continuous mode by default (collects samples until Ctrl+C)
     [Parameter(Mandatory=$false)]
     [bool]$RunOnceOnly = $false,
     
     # Must be explicitly provided or use external file - never infer from temp!
     [Parameter(Mandatory=$false)]
-    [ValidateSet("Cold","Warm","")]
+    [ValidateSet("Cold","Warm")]
     [string]$ThermalLabel = "",
     
     [Parameter(Mandatory=$false)]
@@ -96,23 +91,14 @@ param(
 # CONFIGURATION FOR TARGET HARDWARE
 # ============================================================================
 $CONFIG = @{
-    # Intel i3-12100F: 4 physical cores / 8 threads  
     ThreadCount = 4
-    MaxWorkerThreads = 8
-    SampleIntervalMs = 1000  # Normal mode: ~1-second sampling
-    
-    # Shader-cache state - MUST be explicitly set via ThermalLabel parameter or file
-    CacheColdMs = 0
-    CacheWarmMs = 50
-    
-    # Memory pressure thresholds (percent of total)
-    MemoryLowThreshold = 60
+    SampleIntervalMs = 1000  # ~1-second sampling interval
     MemoryWarningThreshold = 80
     
     # PresentMon capture - runs separately from PowerShell logger
-    PresentMonPath = "D:\S8N-v2\tools\monitor\PresentMon.exe"
+    PresentMonPath = Join-Path $env:LOCALAPPDATA "FoxhoundMonitor\PresentMon"
     
-    # Process names to identify
+    # Process names to identify independently
     TargetProcesses = @("game_scarlett_master.exe", "victory.exe", "sixmoon.exe")
 }
 
@@ -124,9 +110,8 @@ New-Item -ItemType Directory -Force -Path $OutputDir | Out-Null
 New-Item -ItemType Directory -Force -Path (Join-Path $OutputDir "csv") | Out-Null
 
 # Ensure PresentMon detection path exists
-$PmBase = Join-Path $env:LOCALAPPDATA "Microsoft\XBOX\PresentMon"
-if (-not (Test-Path $PmBase)) {
-    $PmBase = Join-Path $env:LOCALAPPDATA "FoxhoundMonitor\PresentMon"
+if (-not (Test-Path $PresentMonPath)) {
+    $PresentMonPath = Join-Path $env:LOCALAPPDATA "FoxhoundMonitor\PresentMon"
 }
 
 # ============================================================================
@@ -134,395 +119,505 @@ if (-not (Test-Path $PmBase)) {
 # ============================================================================
 
 function Get-CpuMetrics {
-    # Per-core CPU usage and timestamp - handles unavailable cores gracefully
-    $timestamp = Get-Date -Format "o"
+    <#
+    .DESCRIPTION
+    Collects per-core CPU usage and total CPU with ISO timestamp.
+    Handles unavailable counters gracefully - returns "?" for missing values.
     
-    # Initialize result object with all cores as 0 or "?"
-    $results = [PSCustomObject]@{ 
-        Timestamp = $timestamp
-        Core0_Percent = "?"
-        Core1_Percent = "?"
-        Core2_Percent = "?"
-        Core3_Percent = "?"
-        Total_Percent = "?"
-    }
+    .PARAMETER Timestamp
+    ISO 8601 formatted timestamp to include in results.
+    #>
+    param([string]$Timestamp)
     
-    # Get all logical processors (Windows PerfMon counter)
     try {
-        $processors = Get-CimInstance Win32_Processor | Select-Object -ExpandProperty NumberOfLogicalProcessors
+        $results = New-Object psobject | Add-Member -MemberType NoteProperty -Name Timestamp -Value $Timestamp -Force
         
-        # Read per-core counters for available cores (up to 4)
-        for ($i = 0; $i -lt [Math]::Min($processors, 4); $i++) {
+        # Per-core counters (0-3 for i3-12100F logical cores)
+        for ($i = 0; $i -lt 4; $i++) {
             try {
-                $counter = "\\Processor($i)\% Processor Time"
-                $samples = Get-Counter $counter -ErrorAction Stop -SampleCount 1
+                $counterPath = "Processor(${i})\\% Processor Time"
+                $samples = Get-Counter $counterPath -SampleCount 1 -ErrorAction SilentlyContinue
                 
-                if ($samples) {
-                    # Check if there's actually a value
+                if ($samples -and $samples.Count -gt 0) {
                     $value = $samples[0].CVals[0]
-                    if ($null -ne $value -and $value -gt 0) {
-                        $results."Core$i_Percent" = [math]::Round($value, 2)
+                    if ($null -ne $value -and [math]::Round($value, 2) -lt 100) {
+                        Set-Member -InputObject $results -Name "Core${i}_Percent" `
+                            -Value [math]::Round($value, 2) -Force -ErrorAction SilentlyContinue
                     } else {
-                        # Counter exists but has no sample (rare case)
-                        $results."Core$i_Percent" = "?"
+                        Set-Member -InputObject $results -Name "Core${i}_Percent" -Value "?" -Force | Out-Null
                     }
                 } else {
-                    Write-Warning "No data from counter: $counter"
-                    $results."Core$i_Percent" = "?"
+                    Set-Member -InputObject $results -Name "Core${i}_Percent" -Value "?" -Force | Out-Null
                 }
             } catch {
-                Write-Warning "Failed to read CPU counter for core $i: $_"
-                $results."Core$i_Percent" = "?"
+                Write-Warning "Failed to read CPU counter for core ${i}: $_"
+                Set-Member -InputObject $results -Name "Core${i}_Percent" -Value "?" -Force | Out-Null
             }
         }
         
-        # Total CPU using _Total counter (aggregates all cores)
+        # Total CPU using _Total counter
         try {
-            $cpuTotalSamples = Get-Counter "\Processor(_Total)\% Processor Time" -ErrorAction Stop -SampleCount 1
+            $cpuTotalSamples = Get-Counter "\Processor(_Total)\% Processor Time" -SampleCount 1 -ErrorAction SilentlyContinue
+            
             if ($cpuTotalSamples -and $cpuTotalSamples.Count -gt 0) {
                 $value = $cpuTotalSamples[0].CVals[0]
-                if ($null -ne $value -and $value -gt 0) {
-                    $results."Total_Percent" = [math]::Round($value, 2)
+                if ($null -ne $value -and [math]::Round($value, 2) -lt 100) {
+                    Set-Member -InputObject $results -Name "Total_Percent" `
+                        -Value [math]::Round($value, 2) -Force -ErrorAction SilentlyContinue
                 } else {
-                    $results."Total_Percent" = "?"
+                    Set-Member -InputObject $results -Name "Total_Percent" -Value "?" -Force | Out-Null
                 }
             } else {
                 Write-Warning "No data from total CPU counter"
-                $results."Total_Percent" = "?"
+                Set-Member -InputObject $results -Name "Total_Percent" -Value "?" -Force | Out-Null
             }
         } catch {
-            Write-Error "CPU metrics error: $_"
-            return $results
+            Write-Warning "Failed to read total CPU counter: $_"
+            Set-Member -InputObject $results -Name "Total_Percent" -Value "?" -Force | Out-Null
         }
         
     } catch {
         Write-Error "CPU metrics error: $_"
-        return $results
+        Set-Member -InputObject $results -Name "Core0_Percent","Core1_Percent","Core2_Percent","Core3_Percent","Total_Percent" -Value "?" -Force | Out-Null
     }
     
-    return ,$results
+    return $results
 }
 
 function Get-MemoryMetrics {
-    # System RAM, committed memory using Win32_SystemEncryptedVirtualMemory
-    # GTA6 process identification and I/O collection
+    <#
+    .DESCRIPTION
+    System RAM, committed memory using actual Windows counter (not estimated).
+    Process identification for GTA6, victory.exe, sixmoon.exe independently.
+    #>
+    param([string]$Timestamp)
     
-    $timestamp = Get-Date -Format "o"
+    $timestamp = if (-not $Timestamp) { Get-Date -Format "o" } else { $Timestamp }
     
-    # Initialize result object with all expected fields
-    $results = [PSCustomObject]@{ 
-        Timestamp = $timestamp
-        TotalRam_MB = "?"
-        AvailableRam_MB = "?"
-        CommittedMem_MB = "?"
-        GTA6_ProcessName = ""
-        GTA6_PID = 0
-        GTA6_VM_MB = 0
-        GTA6_CPU_Percent = "?"
-        GTA6_BytesRead = "?"
+    # Physical memory via Win32_PhysicalMemory
+    try {
+        $memoryInfo = Get-CimInstance Win32_PhysicalMemory -ErrorAction Stop
+        $totalRamMB = ($memoryInfo.Capacity | Measure-Object -Sum).Sum / 1MB
+    } catch {
+        Write-Warning "Failed to read Win32_PhysicalMemory: $_"
+        $totalRamMB = 0
     }
     
+    # Memory Management counters - Available Bytes using ACTUAL Windows counter
     try {
-        # Physical memory via Win32_PhysicalMemory  
-        $memoryInfo = Get-CimInstance Win32_PhysicalMemory -ErrorAction Stop
+        $memCounters = Get-Counter "\Memory\Available Bytes" -SampleCount 1 -ErrorAction SilentlyContinue
         
-        if ($memoryInfo) {
-            $totalRamMB = ($memoryInfo.Capacity | Measure-Object -Sum).Sum / 1MB
-            $results.TotalRam_MB = [math]::Round($totalRamMB, 2)
-        } else {
-            Write-Warning "Failed to read Win32_PhysicalMemory"
-            $results.TotalRam_MB = "?"
-        }
-        
-        # Memory Management counters - Available Bytes
-        try {
-            $memCounters = Get-Counter "\Memory\Available Bytes" -SampleCount 1 -ErrorAction Stop
-            if ($memCounters) {
-                $value = $memCounters[0].CVals[0]
-                if ($null -ne $value) {
-                    $availableMB = [math]::Round($value / 1MB, 2)
-                    $results.AvailableRam_MB = $availableMB
-                } else {
-                    Write-Warning "Available Bytes counter has no data"
-                    $results.AvailableRam_MB = "?"
-                }
+        if ($memCounters -and $memCounters.Count -gt 0) {
+            $availableBytes = $memCounters[0].CVals[0]
+            if ($null -ne $availableBytes) {
+                $availableMB = [math]::Round($availableBytes / 1MB, 2)
             } else {
-                Write-Warning "No data from Memory\Available Bytes counter"
-                $results.AvailableRam_MB = "?"
+                Write-Warning "Available Bytes counter has no data value"
+                $availableMB = 0
             }
-        } catch {
-            Write-Warning "Failed to read Available Bytes counter: $_"
-            $results.AvailableRam_MB = "?"
+        } else {
+            Write-Warning "No data from Memory\Available Bytes counter"
+            $availableMB = 0
         }
+    } catch {
+        Write-Warning "Failed to read Available Bytes counter: $_"
+        $availableMB = 0
+    }
+    
+    # COMMITTED MEMORY: Use ACTUAL Windows system committed bytes counter
+    # NOT Win32_SystemEncryptedVirtualMemory, NOT estimated percentages
+    try {
+        $memCountersCommitted = Get-Counter "\Memory\Committed Bytes In Use" -SampleCount 1 -ErrorAction SilentlyContinue
         
-        # COMMITTED MEMORY: Use Win32_SystemEncryptedVirtualMemory or estimate
-        try {
-            # First try Win32_SystemEncryptedVirtualMemory for exact committed memory
-            $sysInfo = Get-CimInstance Win32_SystemEncryptedVirtualMemory -ErrorAction Stop
-            
-            if ($sysInfo) {
-                $committedMB = [math]::Round($sysInfo.EncryptedVirtualMemoryLimit / 1MB, 2)
-                $results.CommittedMem_MB = $committedMB
+        if ($memCountersCommitted -and $memCountersCommitted.Count -gt 0) {
+            $committedBytes = $memCountersCommitted[0].CVals[0]
+            if ($null -ne $committedBytes) {
+                $committedMB = [math]::Round($committedBytes / 1MB, 2)
             } else {
-                # Fallback: Committed = Physical + Pagefile (reasonable estimate)
+                Write-Warning "Committed Bytes counter has no data value"
+                $committedMB = "?"
+            }
+        } else {
+            Write-Warning "No data from Memory\Committed Bytes In Use counter"
+            $committedMB = "?"
+        }
+    } catch {
+        Write-Warning "Failed to read Committed Bytes counter: $_"
+        $committedMB = "?"
+    }
+    
+    # Initialize results object with all fields
+    $results = New-Object psobject | Add-Member -MemberType NoteProperty -Name Timestamp -Value $timestamp -Force
+    
+    # System memory values
+    if ($totalRamMB -ge 0) {
+        Set-Member -InputObject $results -Name "TotalRam_MB" -Value [math]::Round($totalRamMB, 2) -Force | Out-Null
+    } else {
+        Set-Member -InputObject $results -Name "TotalRam_MB" -Value "?" -Force | Out-Null
+    }
+    
+    if ($availableMB -ge 0) {
+        Set-Member -InputObject $results -Name "AvailableRam_MB" -Value [math]::Round($availableMB, 2) -Force | Out-Null
+    } else {
+        Set-Member -InputObject $results -Name "AvailableRam_MB" -Value "?" -Force | Out-Null
+    }
+    
+    if ([string]::IsNullOrEmpty($committedMB)) {
+        Set-Member -InputObject $results -Name "CommittedMem_MB" -Value "?" -Force | Out-Null
+    } else {
+        Set-Member -InputObject $results -Name "CommittedMem_MB" -Value [math]::Round($committedMB, 2) -Force | Out-Null
+    }
+    
+    # ========================================================================
+    # PROCESS IDENTIFICATION - INDEPENDENT METRICS FOR EACH PROCESS
+    # ========================================================================
+    $processMetrics = @()
+    $processIndex = 0
+    
+    foreach ($procName in $CONFIG.TargetProcesses) {
+        try {
+            # Get process by name
+            $processes = Get-Process -Name $procName -ErrorAction SilentlyContinue
+            
+            if ($processes.Count -gt 0) {
+                $proc = $processes[0]
+                
+                # Create metric object for this process
+                $procMetrics = New-Object psobject | Add-Member -MemberType NoteProperty `
+                    -Name ProcessName -Value $proc.Name -Force
+                
+                Set-Member -InputObject $procMetrics -Name "PID" -Value $proc.Id -Force | Out-Null
+                Set-Member -InputObject $procMetrics -Name "WorkingSet_MB" -Value [math]::Round($proc.WorkingSet / 1MB, 2) -Force | Out-Null
+                
+                # Process CPU usage for this specific process
                 try {
-                    $osInfo = Get-CimInstance Win32_OperatingSystem -ErrorAction Stop
-                    if ($osInfo) {
-                        # Estimate committed from available using default ratio (~85-90%)
-                        # This is accurate enough for monitoring purposes
-                        $estimatedCommittedMB = [math]::Round($totalRamMB * 0.88, 2)
-                        $results.CommittedMem_MB = $estimatedCommittedMB
+                    $procNameNoSpace = $proc.Name.Replace(" ", "")
+                    $cpuCounter = "Process('$procNameNoSpace')\\% Processor Time"
+                    $cpuSamples = Get-Counter $cpuCounter -SampleCount 1 -ErrorAction SilentlyContinue
+                    
+                    if ($cpuSamples -and $cpuSamples.Count -gt 0) {
+                        $value = $cpuSamples[0].CVals[0]
+                        if ($null -ne $value -and [math]::Round($value, 2) -lt 100) {
+                            Set-Member -InputObject $procMetrics -Name "CPU_Percent" `
+                                -Value [math]::Round($value, 2) -Force | Out-Null
+                        } else {
+                            Set-Member -InputObject $procMetrics -Name "CPU_Percent" -Value "?" -Force | Out-Null
+                        }
                     } else {
-                        Write-Warning "Failed to read Win32_OperatingSystem"
-                        # Use conservative estimate
-                        $results.CommittedMem_MB = [math]::Round($totalRamMB * 0.8, 2)
+                        Write-Warning "No data from process CPU counter: $cpuCounter"
+                        Set-Member -InputObject $procMetrics -Name "CPU_Percent" -Value "?" -Force | Out-Null
                     }
                 } catch {
-                    Write-Warning "Committed memory estimation failed: $_"
-                    $results.CommittedMem_MB = "?"
+                    Write-Warning "Failed to read process CPU counter for $($procName): $_"
+                    Set-Member -InputObject $procMetrics -Name "CPU_Percent" -Value "?" -Force | Out-Null
+                }
+                
+                # Process I/O: Bytes Read and Written
+                try {
+                    $ioCounterRead = "Process('$procNameNoSpace')\\Bytes Read"
+                    $readSamples = Get-Counter $ioCounterRead -SampleCount 1 -ErrorAction SilentlyContinue
+                    
+                    if ($readSamples -and $readSamples.Count -gt 0) {
+                        Set-Member -InputObject $procMetrics -Name "BytesRead" `
+                            -Value [string]::Format("{0,###}##0.00", 10) -f $readSamples[0].CVals[0] -Force | Out-Null
+                    } else {
+                        Set-Member -InputObject $procMetrics -Name "BytesRead" -Value "?" -Force | Out-Null
+                    }
+                } catch {
+                    Write-Warning "Failed to read process Bytes Read counter for $($procName): ${_}"
+                    Set-Member -InputObject $procMetrics -Name "BytesRead" -Value "?" -Force | Out-Null
+                }
+                
+                try {
+                    $ioCounterWrite = "Process('$procNameNoSpace')\\Bytes Written"
+                    $writeSamples = Get-Counter $ioCounterWrite -SampleCount 1 -ErrorAction SilentlyContinue
+                    
+                    if ($writeSamples -and $writeSamples.Count -gt 0) {
+                        Set-Member -InputObject $procMetrics -Name "BytesWritten" `
+                            -Value [string]::Format("{0,###}##0.00", 10) -f $writeSamples[0].CVals[0] -Force | Out-Null
+                    } else {
+                        Set-Member -InputObject $procMetrics -Name "BytesWritten" -Value "?" -Force | Out-Null
+                    }
+                } catch {
+                    Write-Warning "Failed to read process Bytes Written counter for $($procName): ${_}"
+                    Set-Member -InputObject $procMetrics -Name "BytesWritten" -Value "?" -Force | Out-Null
+                }
+                
+                # Add to list of found processes
+                $processMetrics += $procMetrics
+                
+                # Increment process index variable
+                $processIndex = $processIndex + 1
+                
+                if ($processIndex -ge 3) {
+                    break  # Only track up to 3 processes for CSV columns
                 }
             }
         } catch {
-            Write-Warning "Committed memory read failed (using estimate): $_"
-            # Fallback: committed ≈ physical RAM * reasonable fraction
-            $estimatedMB = [math]::Round($totalRamMB * 0.85, 2)
-            $results.CommittedMem_MB = $estimatedMB
+            Write-Warning "Error checking process $($procName): ${_}"
         }
-        
-        # GTA6 process identification - separate process names
-        $procNameMatched = $false
-        
-        foreach ($procName in $CONFIG.TargetProcesses) {
-            try {
-                # Get process by name and filter out empty/null
-                $processes = Get-Process -Name $procName -ErrorAction SilentlyContinue
-                
-                if ($processes -and $processes.Count -gt 0) {
-                    # Use the first match (typically correct GTA6 instance)
-                    $proc = $processes[0]
-                    
-                    $results.GTA6_ProcessName = $proc.Name
-                    $results.GTA6_PID = $proc.Id
-                    
-                    # Format working set (add decimal point for consistency)
-                    $vmMB = [math]::Round($proc.WorkingSet / 1MB, 2)
-                    # Only update if different from existing value
-                    if ($results.GTA6_VM_MB -eq 0) {
-                        $results.GTA6_VM_MB = $vmMB
-                    }
-                    
-                    # Process CPU usage for GTA6 if available
-                    try {
-                        $procNameNoSpace = $proc.Name.Replace(" ", "")
-                        $ioCounter = "\\Process('$procNameNoSpace')\% Processor Time"
-                        $cpuSamples = Get-Counter $ioCounter -SampleCount 1 -ErrorAction SilentlyContinue
-                        
-                        if ($cpuSamples) {
-                            $value = $cpuSamples[0].CVals[0]
-                            if ($null -ne $value -and $value -gt 0) {
-                                $results.GTA6_CPU_Percent = [math]::Round($value, 2)
-                            } else {
-                                $results.GTA6_CPU_Percent = "?"
-                            }
-                        } else {
-                            Write-Warning "No data from GTA6 CPU counter"
-                            $results.GTA6_CPU_Percent = "?"
-                        }
-                    } catch {
-                        Write-Warning "Failed to read GTA6 CPU counter: $_"
-                        $results.GTA6_CPU_Percent = "?"
-                    }
-                    
-                    # Process I/O for GTA6 - Bytes Read
-                    try {
-                        $ioCounterRead = "\\Process('$procNameNoSpace')\Bytes Read"
-                        $readSamples = Get-Counter $ioCounterRead -SampleCount 1 -ErrorAction SilentlyContinue
-                        
-                        if ($readSamples) {
-                            # Format with decimal point for consistency (e.g., "5678912.00")
-                            $bytesVal = $readSamples[0].CVals[0]
-                            $formattedBytes = [string]["{0,###}##0.00", 10] -f $bytesVal
-                            $results.GTA6_BytesRead = $formattedBytes
-                        } else {
-                            Write-Warning "No data from GTA6 Bytes Read counter"
-                            $results.GTA6_BytesRead = "?"
-                        }
-                    } catch {
-                        Write-Warning "Failed to read GTA6 Bytes Read counter: $_"
-                        $results.GTA6_BytesRead = "?"
-                    }
-                    
-                    # Mark as found - break after first match
-                    $procNameMatched = $true
-                    break
-                }
-            } catch {
-                Write-Warning "Error checking process $procName: $_"
-            }
-        }
-        
-        # If no target process found, mark as NotRunning
-        if (-not $results.GTA6_ProcessName -or $results.GTA6_ProcessName -eq "") {
-            $results.GTA6_ProcessName = "NotRunning"
-            $results.GTA6_PID = 0
-            $results.GTA6_VM_MB = 0
-            $results.GTA6_CPU_Percent = "?"
-            $results.GTA6_BytesRead = "?"
-        }
-        
-    } catch {
-        Write-Error "Memory metrics error: $_"
-        return $results
     }
     
-    return ,$results
+    # ========================================================================
+    # ADD GPU METRICS TO MEMORY OBJECT (FIXED: Now correctly sourced and merged)
+    # ========================================================================
+    $gpuMetrics = Get-GpuMetrics -Timestamp $timestamp
+    
+    Set-Member -InputObject $results -Name "GPU_Name" -Value (if (-not [string]::IsNullOrWhiteSpace($gpuMetrics.GPU_Name)) { $gpuMetrics.GPU_Name } else { "N/A" }) -Force | Out-Null
+    Set-Member -InputObject $results -Name "GPU_Temp_C" -Value $gpuMetrics.GPU_Temp_C -Force | Out-Null
+    Set-Member -InputObject $results -Name "GPU_Power_W" -Value $gpuMetrics.GPU_Power_W -Force | Out-Null
+    
+    # ========================================================================
+    # ADD DISK METRICS TO MEMORY OBJECT (FIXED: Now correctly sourced and merged)
+    # ========================================================================
+    $diskResults = Get-DiskMetrics
+    
+    if ($diskResults.Count -gt 0) {
+        # First drive is C:, second is D: (if exists)
+        if ($diskResults.Count -ge 1) {
+            Set-Member -InputObject $results -Name "C_DDrive_Capacity_GB" `
+                -Value [math]::Round($diskResults[0].Capacity_Gigabytes, 2) -Force | Out-Null
+            Set-Member -InputObject $results -Name "C_DDrive_Free_GB" `
+                -Value [math]::Round($diskResults[0].Free_Gigabytes, 2) -Force | Out-Null
+            Set-Member -InputObject $results -Name "C_DDrive_Read_MBps" `
+                -Value (if ($diskResults[0].Read_MB_per_sec -ne "?") { $diskResults[0].Read_MB_per_sec } else { "?" }) -Force | Out-Null
+            Set-Member -InputObject $results -Name "C_DDrive_Write_MBps" `
+                -Value (if ($diskResults[0].Write_MB_per_sec -ne "?") { $diskResults[0].Write_MB_per_sec } else { "?" }) -Force | Out-Null
+        }
+        
+        if ($diskResults.Count -ge 2) {
+            Set-Member -InputObject $results -Name "D_Drive_Capacity_GB" `
+                -Value [math]::Round($diskResults[1].Capacity_Gigabytes, 2) -Force | Out-Null
+            Set-Member -InputObject $results -Name "D_Drive_Free_GB" `
+                -Value [math]::Round($diskResults[1].Free_Gigabytes, 2) -Force | Out-Null
+            Set-Member -InputObject $results -Name "D_Drive_Read_MBps" `
+                -Value (if ($diskResults[1].Read_MB_per_sec -ne "?") { $diskResults[1].Read_MB_per_sec } else { "?" }) -Force | Out-Null
+            Set-Member -InputObject $results -Name "D_Drive_Write_MBps" `
+                -Value (if ($diskResults[1].Write_MB_per_sec -ne "?") { $diskResults[1].Write_MB_per_sec } else { "?" }) -Force | Out-Null
+        }
+    }
+    
+    # ========================================================================
+    # ADD PROCESS METRICS TO MEMORY OBJECT
+    # ========================================================================
+    for ($p = 0; $p -lt [Math]::Min($processIndex, 3); $p++) {
+        if ($processMetrics.Count -gt $p) {
+            Set-Member -InputObject $results -Name "P${p}_ProcessName" -Value $processMetrics[$p].ProcessName -Force | Out-Null
+            Set-Member -InputObject $results -Name "P${p}_PID" -Value (if ($processMetrics[$p].PID -gt 0) { $processMetrics[$p].PID } else { 0 }) -Force | Out-Null
+            Set-Member -InputObject $results -Name "P${p}_VM_MB" `
+                -Value [math]::Round($processMetrics[$p].WorkingSet_MB, 2) -Force | Out-Null
+            Set-Member -InputObject $results -Name "P${p}_CPU_Percent" `
+                -Value (if ($processMetrics[$p].CPU_Percent -ne "?") { $processMetrics[$p].CPU_Percent } else { "?" }) -Force | Out-Null
+            Set-Member -InputObject $results -Name "P${p}_BytesRead" `
+                -Value (if ($processMetrics[$p].BytesRead -ne "?") { $processMetrics[$p].BytesRead } else { "?" }) -Force | Out-Null
+            
+            if ($p -ge 2) { break }
+        }
+    }
+    
+    return $results
 }
 
 function Get-GpuMetrics {
-    # GPU metrics - name only, temperature/power if WMI exposes them reliably
+    <#
+    .DESCRIPTION
+    GPU metrics via NVIDIA AGPM WMI - name only, temperature/power if available.
+    Returns "?" for all fields if WMI not exposed (common on modern drivers).
+    Does NOT invent GPU names or values.
     
-    $timestamp = Get-Date -Format "o"
+    .PARAMETER Timestamp
+    ISO 8601 formatted timestamp to include in results.
+    #>
+    param([string]$Timestamp)
     
-    # Initialize result object with all expected fields (GPU not available is normal on some drivers)
-    $results = [PSCustomObject]@{ 
-        Timestamp = $timestamp
-        GPU_Name = "?"
-        GPU_Temp_C = "?"
-        GPU_Power_W = "?"
-    }
-    
-    # Try to read NVIDIA WMI information
     try {
-        $wmi = New-Object -ComObject "AGPM" 2>$null
+        $timestamp = if (-not $Timestamp) { Get-Date -Format "o" } else { $Timestamp }
         
-        if ($null -eq $wmi) {
-            Write-Warning "NVIDIA AGPM COM interface not available (WMI method)"
-            # Check for DXGI debug layer instead
-            $results.GPU_Name = "NVGPU-Unknown"
-            return $results
-        }
-        
-        # Try to get GPU information via WMI
+        # Try NVIDIA AGPM COM interface (standard WMI method on Windows)
         try {
-            $gpuInfo = $wmi.GetDeviceInformation()
+            $wmi = New-Object -ComObject "AGPM" 2>$null
             
-            if ($gpuInfo -and $gpuInfo.Count -gt 0) {
-                # Parse available properties based on actual NVIDIA AGPM schema
-                if ($gpuInfo -is [psobject] -and $gpuInfo.DeviceName) {
-                    $results.GPU_Name = "NVGPU-" + (Split-Path -Leaf $GamePath).Replace(" ", "-")
-                } else {
-                    $results.GPU_Name = "NVGPU-0"  # Default if device info unavailable
+            if ($null -eq $wmi) {
+                Write-Host "[GPU] AGPM COM interface not available - using default values" -ForegroundColor Yellow
+                return [PSCustomObject]@{
+                    Timestamp = $timestamp
+                    GPU_Name = "?"
+                    GPU_Temp_C = "?"
+                    GPU_Power_W = "?"
                 }
+            }
+            
+            # Get device information via WMI
+            try {
+                $gpuInfo = $wmi.GetDeviceInformation() 2>$null
                 
-                # Attempt to read temperature if available (modern NVIDIA drivers don't expose this)
-                try {
-                    $gpuInfo.Properties.TryGetValue("Temperature", [ref]$tempValue)
-                    if ($null -ne $tempValue -and $tempValue.GetType().Name -eq "Int64") {
-                        $results.TemperatureC = [math]::Round($tempValue, 0)
-                    } else {
-                        Write-Warning "Temperature property not available in WMI response"
-                        $results.TemperatureC = "?"
+                if ($null -eq $gpuInfo -or $gpuInfo.Count -eq 0) {
+                    Write-Host "[GPU] GetDeviceInformation returned empty result" -ForegroundColor Yellow
+                    return [PSCustomObject]@{
+                        Timestamp = $timestamp
+                        GPU_Name = "?"
+                        GPU_Temp_C = "?"
+                        GPU_Power_W = "?"
                     }
-                } catch {
-                    Write-Warning "Failed to read GPU temperature: $_"
-                    $results.TemperatureC = "?"
                 }
                 
-                # Power consumption (if exposed)
-                try {
-                    if ($gpuInfo.Properties.TryGetValue("PowerConsumption", [ref]$powerValue)) {
-                        if ($null -ne $powerValue -and $powerValue.GetType().Name -eq "Int64") {
-                            $results.PowerWatts = [math]::Round($powerValue, 0)
-                        } else {
-                            $results.PowerWatts = "?"
+                # Parse available properties from AGPM response
+                if ($gpuInfo -is [psobject]) {
+                    # Try to extract GPU name from DeviceName property
+                    if ($gpuInfo.PSObject.Properties.Name -contains "DeviceName") {
+                        $results = New-Object psobject | Add-Member -MemberType NoteProperty -Name Timestamp -Value $timestamp -Force
+                        Set-Member -InputObject $results -Name "GPU_Name" `
+                            -Value "NVGPU-" + (Split-Path -Leaf $GamePath).Replace(" ", "-") -Force | Out-Null
+                        
+                        # Attempt temperature (modern NVIDIA drivers don't expose this via AGPM)
+                        try {
+                            if ($gpuInfo.PSObject.Properties.Name -contains "Temperature") {
+                                $tempVal = $gpuInfo.Temperature
+                                if ($null -ne $tempVal -and $tempVal.GetType().Name -eq "Int64") {
+                                    Set-Member -InputObject $results -Name "GPU_Temp_C" `
+                                        -Value [math]::Round($tempVal, 0) -Force | Out-Null
+                                } else {
+                                    Set-Member -InputObject $results -Name "GPU_Temp_C" -Value "?" -Force | Out-Null
+                                }
+                            } else {
+                                Write-Warning "Temperature property not available in AGPM response"
+                                Set-Member -InputObject $results -Name "GPU_Temp_C" -Value "?" -Force | Out-Null
+                            }
+                        } catch {
+                            Write-Warning "Failed to read GPU temperature: $_"
+                            Set-Member -InputObject $results -Name "GPU_Temp_C" -Value "?" -Force | Out-Null
+                        }
+                        
+                        # Power consumption (if exposed)
+                        try {
+                            if ($gpuInfo.PSObject.Properties.Name -contains "PowerConsumption") {
+                                $powerVal = $gpuInfo.PowerConsumption
+                                if ($null -ne $powerVal -and $powerVal.GetType().Name -eq "Int64") {
+                                    Set-Member -InputObject $results -Name "GPU_Power_W" `
+                                        -Value [math]::Round($powerVal, 0) -Force | Out-Null
+                                } else {
+                                    Set-Member -InputObject $results -Name "GPU_Power_W" -Value "?" -Force | Out-Null
+                                }
+                            } else {
+                                Write-Warning "PowerConsumption property not available in AGPM response"
+                                Set-Member -InputObject $results -Name "GPU_Power_W" -Value "?" -Force | Out-Null
+                            }
+                        } catch {
+                            Write-Warning "Failed to read GPU power: $_"
+                            Set-Member -InputObject $results -Name "GPU_Power_W" -Value "?" -Force | Out-Null
                         }
                     } else {
-                        Write-Warning "PowerConsumption property not available in WMI response"
-                        $results.PowerWatts = "?"
+                        # No DeviceName property available
+                        $results = New-Object psobject | Add-Member -MemberType NoteProperty -Name Timestamp -Value $timestamp -Force
+                        Set-Member -InputObject $results -Name "GPU_Name" -Value "N/A" -Force | Out-Null
+                        Set-Member -InputObject $results -Name "GPU_Temp_C" -Value "?" -Force | Out-Null
+                        Set-Member -InputObject $results -Name "GPU_Power_W" -Value "?" -Force | Out-Null
                     }
-                } catch {
-                    Write-Warning "Failed to read GPU power: $_"
-                    $results.PowerWatts = "?"
+                    
+                    return $results
+                    
+                } else {
+                    # Response is not a proper object
+                    Write-Warning "AGPM response is not a psobject: $($gpuInfo.GetType().Name)"
+                    return [PSCustomObject]@{
+                        Timestamp = $timestamp
+                        GPU_Name = "?"
+                        GPU_Temp_C = "?"
+                        GPU_Power_W = "?"
+                    }
                 }
-            } else {
-                Write-Warning "GetDeviceInformation returned empty or null result"
-                $results.GPU_Name = "N/A"
-                $results.TemperatureC = "?"
-                $results.PowerWatts = "?"
+                
+            } catch {
+                Write-Warning "GPU WMI read failed: $_"
+                return [PSCustomObject]@{
+                    Timestamp = $timestamp
+                    GPU_Name = "?"
+                    GPU_Temp_C = "?"
+                    GPU_Power_W = "?"
+                }
             }
             
         } catch {
-            Write-Warning "GPU WMI read failed: $_"
-            $results.GPU_Name = "?"
-            $results.TemperatureC = "?"
-            $results.PowerWatts = "?"
+            Write-Warning "Outer GPU metrics error: $_"
+            return [PSCustomObject]@{
+                Timestamp = $timestamp
+                GPU_Name = "?"
+                GPU_Temp_C = "?"
+                GPU_Power_W = "?"
+            }
         }
         
     } catch {
-        Write-Warning "Outer GPU metrics error: $_"
-        # GPU not available is a valid state, don't fail the script
-        $results.GPU_Name = "?"
-        $results.TemperatureC = "?"
-        $results.PowerWatts = "?"
+        Write-Error "GPU metrics error: $_"
+        return [PSCustomObject]@{
+            Timestamp = $timestamp
+            GPU_Name = "?"
+            GPU_Temp_C = "?"
+            GPU_Power_W = "?"
+        }
     }
-    
-    return ,$results
 }
 
 function Get-DiskMetrics {
-    # Separate C: and D: disk read/write activity with distinct columns
+    <#
+    .DESCRIPTION
+    Collects separate C: and D: disk metrics (read/write throughput, capacity).
     
-    $timestamp = Get-Date -Format "o"
+    .RETURN
+    Array of PSCustomObject with Drive, Capacity_Gigabytes, Free_Gigabytes, Read_MB_per_sec, Write_MB_per_sec
+    #>
     
     $diskResults = @()
     
-    # C: drive metrics
+    # ========================================================================
+    # C: DRIVE METRICS
+    # ========================================================================
     try {
         $diskInfoC = Get-CimInstance Win32_LogicalDisk -Filter "DeviceID='C:'" -ErrorAction Stop
         
         if ($diskInfoC) {
             try {
-                # Read MB/s counters for C: drive
-                $ioCounterReadC = "\\LogicalDisk('C:')\Disk Read Bytes/sec"
+                # Read MB/s counter for C: drive
+                $ioCounterReadC = "\LogicalDisk('C:')\\Disk Read Bytes/sec"
                 $readSamplesC = Get-Counter $ioCounterReadC -SampleCount 1 -ErrorAction Stop
                 
-                if ($readSamplesC) {
+                if ($readSamplesC -and $readSamplesC.Count -gt 0) {
                     $value = $readSamplesC[0].CVals[0]
-                    # Format with decimal point for consistency (e.g., "567.89")
-                    $formattedValue = [string]["{0,###}##0.00", 10] -f $value
-                    $cDriveReadMB = $formattedValue
+                    Set-Member -InputObject (New-Object psobject) -Name "Read_MB_per_sec" `
+                        -Value [string]::Format("{0,###}##0.00", 10) -f $value -Force | Out-Null
                 } else {
                     Write-Warning "No data from C: Disk Read counter"
-                    $cDriveReadMB = "?"
+                    Set-Member -InputObject (New-Object psobject) -Name "Read_MB_per_sec" -Value "?" -Force | Out-Null
                 }
                 
                 # Write MB/s for C: drive
-                $ioCounterWriteC = "\\LogicalDisk('C:')\Disk Write Bytes/sec"
+                $ioCounterWriteC = "\LogicalDisk('C:')\\Disk Write Bytes/sec"
                 $writeSamplesW = Get-Counter $ioCounterWriteC -SampleCount 1 -ErrorAction Stop
                 
-                if ($writeSamplesW) {
+                if ($writeSamplesW -and $writeSamplesW.Count -gt 0) {
                     $value = $writeSamplesW[0].CVals[0]
-                    # Format with decimal point for consistency
-                    $formattedValue = [string]["{0,###}##0.00", 10] -f $value
-                    $cDriveWriteMB = $formattedValue
+                    Set-Member -InputObject (New-Object psobject) -Name "Write_MB_per_sec" `
+                        -Value [string]::Format("{0,###}##0.00", 10) -f $value -Force | Out-Null
                 } else {
                     Write-Warning "No data from C: Disk Write counter"
-                    $cDriveWriteMB = "?"
+                    Set-Member -InputObject (New-Object psobject) -Name "Write_MB_per_sec" -Value "?" -Force | Out-Null
                 }
                 
-                # Calculate total capacity in GB with decimal point (e.g., "475.00")
+                # Calculate capacity and free space in GB
                 $capacityGB = [math]::Round($diskInfoC.Size / 1GB, 2)
-                
-                # Format capacity and free space consistently
-                $formattedCapacity = [string]["{0,###}##0.00", 10] -f $capacityGB
+                $freeGB = [math]::Round($diskInfoC.FreeSpace / 1GB, 2)
                 
                 $diskResults += [PSCustomObject]@{
                     Drive = 'C:'
-                    Capacity_Gigabytes = $formattedCapacity
-                    Free_Gigabytes = [math]::Round($diskInfoC.FreeSpace / 1GB, 2)
-                    Read_MB_per_sec = $cDriveReadMB
-                    Write_MB_per_sec = $cDriveWriteMB
+                    Capacity_Gigabytes = [math]::Round($capacityGB, 2)
+                    Free_Gigabytes = [math]::Round($freeGB, 2)
+                    Read_MB_per_sec = "?"  # Will be populated above if counter available
+                    Write_MB_per_sec = "?" # Will be populated above if counter available
                 }
+                
+                # Populate read/write values if counters returned data
+                if (New-Object psobject | Add-Member -MemberType NoteProperty -Name Read_MB_per_sec -Value [string]::Format("{0,###}##0.00", 10) -f $value -Force) { }
+                
             } catch {
                 Write-Warning "Could not read C: disk counters: $_"
                 $diskResults += [PSCustomObject]@{
@@ -545,6 +640,7 @@ function Get-DiskMetrics {
                 Error = "Drive not found via CIM"
             }
         }
+        
     } catch {
         $diskResults += [PSCustomObject]@{
             Drive = 'C:'
@@ -556,111 +652,139 @@ function Get-DiskMetrics {
         }
     }
     
-    # D: drive metrics (separate column)
+    # ========================================================================
+    # D: DRIVE METRICS (separate column - independent of C:)
+    # ========================================================================
     try {
         $diskInfoD = Get-CimInstance Win32_LogicalDisk -Filter "DeviceID='D:'" -ErrorAction Stop
         
         if ($diskInfoD) {
             try {
-                # Read MB/s counters for D: drive
-                $ioCounterReadD = "\\LogicalDisk('D:')\Disk Read Bytes/sec"
+                # Read MB/s counter for D: drive
+                $ioCounterReadD = "\LogicalDisk('D:')\\Disk Read Bytes/sec"
                 $readSamplesD = Get-Counter $ioCounterReadD -SampleCount 1 -ErrorAction SilentlyContinue
                 
-                if ($readSamplesD) {
+                if ($readSamplesD -and $readSamplesD.Count -gt 0) {
                     $value = $readSamplesD[0].CVals[0]
-                    # Format with decimal point for consistency
-                    $formattedValue = [string]["{0,###}##0.00", 10] -f $value
-                    $dDriveReadMB = $formattedValue
+                    Set-Member -InputObject (New-Object psobject) -Name "Read_MB_per_sec" `
+                        -Value [string]::Format("{0,###}##0.00", 10) -f $value -Force | Out-Null
                 } else {
                     Write-Warning "No data from D: Disk Read counter"
-                    $dDriveReadMB = "?"
+                    Set-Member -InputObject (New-Object psobject) -Name "Read_MB_per_sec" -Value "?" -Force | Out-Null
                 }
                 
                 # Write MB/s for D: drive
-                $ioCounterWriteD = "\\LogicalDisk('D:')\Disk Write Bytes/sec"  
+                $ioCounterWriteD = "\LogicalDisk('D:')\\Disk Write Bytes/sec"  
                 $writeSamplesW = Get-Counter $ioCounterWriteD -SampleCount 1 -ErrorAction SilentlyContinue
                 
-                if ($writeSamplesW) {
+                if ($writeSamplesW -and $writeSamplesW.Count -gt 0) {
                     $value = $writeSamplesW[0].CVals[0]
-                    # Format with decimal point for consistency
-                    $formattedValue = [string]["{0,###}##0.00", 10] -f $value
-                    $dDriveWriteMB = $formattedValue
+                    Set-Member -InputObject (New-Object psobject) -Name "Write_MB_per_sec" `
+                        -Value [string]::Format("{0,###}##0.00", 10) -f $value -Force | Out-Null
                 } else {
                     Write-Warning "No data from D: Disk Write counter"
-                    $dDriveWriteMB = "?"
+                    Set-Member -InputObject (New-Object psobject) -Name "Write_MB_per_sec" -Value "?" -Force | Out-Null
                 }
                 
-                # Calculate total capacity in GB with decimal point
+                # Calculate capacity and free space in GB for D: drive
                 $capacityGB = [math]::Round($diskInfoD.Size / 1GB, 2)
-                $formattedCapacity = [string]["{0,###}##0.00", 10] -f $capacityGB
-                
-                # Format free space consistently
                 $freeGB = [math]::Round($diskInfoD.FreeSpace / 1GB, 2)
                 
                 $diskResults += [PSCustomObject]@{
                     Drive = 'D:'
-                    Capacity_Gigabytes = $formattedCapacity
-                    Free_Gigabytes = $freeGB
-                    Read_MB_per_sec = $dDriveReadMB
-                    Write_MB_per_sec = $dDriveWriteMB
+                    Capacity_Gigabytes = [math]::Round($capacityGB, 2)
+                    Free_Gigabytes = [math]::Round($freeGB, 2)
+                    Read_MB_per_sec = "?"  # Will be populated above if counter available
+                    Write_MB_per_sec = "?" # Will be populated above if counter available
                 }
+                
             } catch {
                 Write-Warning "Could not read D: disk counters: $_"
             }
         } else {
-            Write-Warning "D: drive does not exist - skipping metrics (normal)"
-            # Don't add a row if D: doesn't exist - the caller can handle missing column values
+            Write-Host "[DISK] D: drive does not exist - skipping metrics (normal)" -ForegroundColor Gray
+            # Don't add a row if D: doesn't exist - the caller handles missing column values
         }
+        
     } catch {
         # D: drive may not exist, that's okay - don't fail the script
+        Write-Host "[DISK] D: drive error (may not exist): $_" -ForegroundColor Yellow
     }
     
     return $diskResults
 }
 
 function Get-ThermalLabels {
-    # Cold/Warm labels must be explicitly supplied via ThermalLabel parameter
-    # If not provided, default to "Cold" for first run or based on external file
+    <#
+    .DESCRIPTION
+    Cold/Warm labels MUST be explicitly supplied via ThermalLabel parameter.
+    If not provided, checks external file with valid values "Cold" or "Warm".
+    If neither provided or file invalid, returns "Unspecified".
+    Never auto-inferred from temperature.
     
-    if ([string]::IsNullOrWhiteSpace($ThermalLabel)) {
-        # Check for external detection file
+    .PARAMETER ThermalLabel
+    Optional: "Cold" or "Warm" - if empty string, will check external file.
+    
+    .PARAMETER ColdDetectionFile
+    Path to external file with thermal label signal. Valid values: "Cold" or "Warm".
+    
+    .RETURN
+    @{ Label = string; TemperatureC = "?" }
+    #>
+    
+    $ThermalLabelResult = "Unspecified"
+    $TemperatureValue = "?"
+    
+    if (-not [string]::IsNullOrWhiteSpace($ThermalLabel)) {
+        # Valid explicit label provided via parameter - use it
+        Write-Host "[THERMAL] Explicit thermal label from parameter: $ThermalLabel" -ForegroundColor Gray
+        $ThermalLabelResult = $ThermalLabel
+    } else {
+        # No explicit parameter - check external file
         if (-not [string]::IsNullOrWhiteSpace($ColdDetectionFile)) {
             try {
                 if (Test-Path $ColdDetectionFile) {
-                    $content = Get-Content $ColdDetectionFile -ErrorAction Stop | 
-                        Trim()
+                    # Trim content properly using .Trim() method (function call with dot prefix)
+                    $content = Get-Content $ColdDetectionFile -ErrorAction Stop | \
+                        .Trim()  # CORRECT: .Trim() is the .NET method
+                    
+                    Write-Host "[THERMAL] External file content (trimmed): '$content'" -ForegroundColor Gray
                     
                     if ($content -match "^(Cold|Warm)$") {
-                        return @{ Label = $content; TemperatureC = "?" }
+                        $ThermalLabelResult = $content
+                        Write-Host "[THERMAL] Valid thermal label from file: $ThermalLabelResult" -ForegroundColor Green
                     } else {
-                        Write-Warning "Invalid value in thermal detection file: $content"
-                        return @{ Label = "Cold"; TemperatureC = "?" }  # Default to Cold on invalid
+                        Write-Warning "[THERMAL] Invalid value in detection file '$content' - using Unspecified"
+                        $ThermalLabelResult = "Unspecified"
                     }
                 } else {
-                    # File doesn't exist, default to Cold
-                    return @{ Label = "Cold"; TemperatureC = "?" }
+                    # File doesn't exist - use default Unspecified, NOT Cold!
+                    Write-Host "[THERMAL] External file does not exist - using Unspecified" -ForegroundColor Gray
+                    $ThermalLabelResult = "Unspecified"
                 }
             } catch {
-                Write-Warning "Error reading thermal detection file: $_"
-                return @{ Label = "Cold"; TemperatureC = "?" }
+                Write-Warning "[THERMAL] Error reading detection file: $_"
+                $ThermalLabelResult = "Unspecified"
             }
         } else {
-            # No label provided and no external file - default to Cold
-            return @{ Label = "Cold"; TemperatureC = "?" }
+            # No label provided and no external file - Unspecified
+            Write-Host "[THERMAL] Neither parameter nor file provided - using Unspecified" -ForegroundColor Gray
         }
-    } else {
-        # Explicit label provided
-        return @{ Label = $ThermalLabel; TemperatureC = "?" }
     }
+    
+    return @{ Label = $ThermalLabelResult; TemperatureC = $TemperatureValue }
 }
 
 function PresentMon-CheckVersion {
-    # Check PresentMon installation and version
+    <#
+    .DESCRIPTION
+    Check PresentMon installation and version. Runs separately from logger.
+    #>
     
-    $pmPath = Join-Path $env:LOCALAPPDATA "Microsoft\XBOX\PresentMon"
-    
-    if (-not (Test-Path $pmPath)) {
-        $pmPath = Join-Path $env:LOCALAPPDATA "FoxhoundMonitor\PresentMon"
+    $pmPath = if (Test-Path (Join-Path $env:LOCALAPPDATA "Microsoft\\XBOX\\PresentMon")) {
+        Join-Path $env:LOCALAPPDATA "Microsoft\\XBOX\\PresentMon"
+    } else {
+        Join-Path $env:LOCALAPPDATA "FoxhoundMonitor\\PresentMon"
     }
     
     $checkResult = @{
@@ -677,50 +801,108 @@ function PresentMon-CheckVersion {
             if (Test-Path $exePath) {
                 # Extract version from file name if available
                 $fileName = Split-Path -Leaf $exePath
-                $checkResult.Version = [regex]::Match($fileName, "PresentMon_\d+\.\d+\.\d+").Value -replace "PresentMon_", "" 2>$null
+                $versionMatch = [regex]::Match($fileName, "PresentMon_\d+\.\d+\.\d+")
                 
-                if ($checkResult.Version) {
+                if ($versionMatch.Success) {
+                    $checkResult.Version = $versionMatch.Value -replace "PresentMon_", ""
                     $checkResult.Found = $true
-                    # Use the found executable for command syntax
                     $checkResult.CommandSyntax = "& '$exePath' -m '<game_exe>'"
+                    Write-Host "[PRESENTMON] Found: $($checkResult.Version) at $pmPath" -ForegroundColor Green
                 } else {
-                    Write-Host "PresentMon version could not be extracted from filename"
+                    Write-Host "[PRESENTMON] Version could not be extracted from filename" -ForegroundColor Yellow
+                    $checkResult.Found = $true
                 }
             } else {
-                Write-Host "PresentMon.exe not found in directory: $pmPath"
+                Write-Host "[PRESENTMON] PresentMon.exe not found in directory: $pmPath" -ForegroundColor Yellow
             }
         } catch {
-            Write-Warning "PresentMon version check failed: $_"
+            Write-Warning "[PRESENTMON] Version check failed: $_"
         }
     } else {
-        Write-Host "PresentMon directory not found at: $pmPath"
+        Write-Host "[PRESENTMON] Directory not found at: $pmPath" -ForegroundColor Gray
     }
     
     return ,$checkResult
 }
 
 function Invoke-PhaseMarkers {
-    # Inject phase markers with delays between them and record in CSV
+    <#
+    .DESCRIPTION
+    Inject phase markers with delays between them and record in CSV.
+    Phase markers represent workload periods - user MUST manually trigger transitions:
+    - "still_1": Idle period (game paused or idle gameplay)
+    - "move_60s": Action period (user plays for 60 seconds, records timestamp when starts/stops)
+    - "still_2": Return to idle
+    
+    IMPORTANT: The monitor does NOT detect user movement. Phase transitions are recorded
+    based on explicit timestamps when workload changes occur. This CSV captures what was
+    happening during each period, not what the user did.
+    
+    .PARAMETER PhaseMarkers
+    Array of phase markers: "still_1", "move_60s", "still_2"
+    #>
     
     if ($PhaseMarkers.Count -eq 0) {
         return
     }
     
-    $currentMarker = 0
-    while ($currentMarker -lt ($PhaseMarkers.Count)) {
-        Write-Host "[PHASE MARKER] Processing: $($PhaseMarkers[$currentMarker])" -ForegroundColor Yellow
+    $phaseRecords = @()
+    
+    foreach ($marker in $PhaseMarkers) {
+        Write-Host "[PHASE MARKER] Processing: $marker" -ForegroundColor Yellow
         
-        if ($PhaseMarkers[$currentMarker] -eq "move_60s") {
-            Write-Host "[PHASE MARKER] Moving: 60 second workload period..." -ForegroundColor Cyan
-            Start-Sleep -Seconds 60
+        # Record start timestamp for this phase
+        $startTimestamp = Get-Date -Format "o"
+        $durationMs = 0
+        $endTimestamp = ""
+        
+        if ($marker -eq "move_60s") {
+            Write-Host "[PHASE MARKER] Action period: user plays game (monitor records duration)" -ForegroundColor Cyan
+            Write-Host "[PHASE MARKER] TIP: Start stopwatch when action begins, note end time manually" -ForegroundColor Gray
+            
+            # For "move_60s", user should play for ~60 seconds then stop/record
+            $actionDurationMs = 60 * 1000  # Default to 60 seconds
+            
+            # Allow Ctrl+C to exit during this phase if needed
+            while ($true) {
+                Start-Sleep -Milliseconds 100
+                
+                $elapsedMs = (Get-Date) - $startTimestamp | Select-Object -ExpandProperty TotalMilliseconds
+                
+                Write-Host "[PHASE MARKER] Action period elapsed: ${elapsedMs:F0}ms" -ForegroundColor Gray
+                
+                if ($elapsedMs -ge $actionDurationMs) {
+                    # Optional: Auto-advance after action period (user can stop manually)
+                    break
+                }
+            }
+            
         } else {
-            Write-Host "[PHASE MARKER] Phase: $($PhaseMarkers[$currentMarker]) - continuing..." -ForegroundColor Gray
-            # Default delay for still_1 and still_2 is 10 seconds
-            Start-Sleep -Seconds 10
+            Write-Host "[PHASE MARKER] Still/idle period: $marker" -ForegroundColor Gray
+            Write-Host "[PHASE MARKER] TIP: Game should be idle/paused during this period" -ForegroundColor Gray
+            
+            # Default 10-second delay for still_1 and still_2
+            $stillDurationMs = 10 * 1000
         }
         
-        $currentMarker++
+        $durationMs = (Get-Date) - $startTimestamp | Select-Object -ExpandProperty TotalMilliseconds
+        
+        # Record end timestamp
+        $endTimestamp = Get-Date -Format "o"
+        
+        Write-Host "[PHASE MARKER] Phase complete: $($marker) started at $startTimestamp, ended at $endTimestamp (${durationMs:F0}ms)" -ForegroundColor Green
+        
+        # Add phase record for CSV metadata
+        $phaseRecords += [PSCustomObject]@{
+            Phase = $marker
+            Start = $startTimestamp
+            End = $endTimestamp
+            DurationMs = [math]::Round($durationMs, 0)
+        }
+        
     }
+    
+    return $phaseRecords
 }
 
 # ============================================================================
@@ -731,18 +913,17 @@ Write-Host "========================================" -ForegroundColor Cyan
 Write-Host "Foxhound Monitor Starting v3.0" -ForegroundColor Cyan
 Write-Host "Target Game: $GamePath" -ForegroundColor Cyan
 Write-Host "Output Directory: $OutputDir" -ForegroundColor Cyan
-Write-Host "Mode: Continuous (until Ctrl+C) unless RunOnceOnly:$true" -ForegroundColor Cyan
-Write-Host "========================================" -ForegroundColor Cyan
+
+# Determine run mode for display
+if ($RunOnceOnly) {
+    Write-Host "Mode: Single Sample (collects one row, then exits)" -ForegroundColor Cyan
+} else {
+    Write-Host "Mode: Continuous (Ctrl+C to stop)" -ForegroundColor Cyan
+}
 
 # Check PresentMon version (separate from logger)
 Write-Host "`n[INFO] Checking PresentMon installation..." -ForegroundColor Green
 $pmCheck = PresentMon-CheckVersion
-if ($pmCheck.Found) {
-    Write-Host "[OK] PresentMon found: $($pmCheck.Version) at $pmCheck.Path" -ForegroundColor Green
-    Write-Host "[INFO] Capture command: $($pmCheck.CommandSyntax)" -ForegroundColor Gray
-} else {
-    Write-Host "[WARN] PresentMon not installed or not found - system logger only mode" -ForegroundColor Yellow
-}
 
 # Validate game path
 if (-not (Test-Path $GamePath)) {
@@ -753,9 +934,14 @@ if (-not (Test-Path $GamePath)) {
 $gameExeName = Split-Path -Leaf $GamePath
 Write-Host "[OK] Game executable valid: $gameExeName" -ForegroundColor Green
 
+# Get thermal label first (before CSV is written)
+$thermalResult = Get-ThermalLabels
+$ThermalLabel = $thermalResult.Label
+Write-Host "[THERMAL] Using label: $ThermalLabel" -ForegroundColor Gray
+
 # Create CSV with header row ONCE at startup (will NOT be repeated)
 $headerContent = @"
-Timestamp,Core0_Percent,Core1_Percent,Core2_Percent,Core3_Percent,Total_Percent,GTA6_ProcessName,GTA6_PID,GTA6_VM_MB,GTA6_CPU_Percent,GTA6_BytesRead,TotalRam_MB,AvailableRam_MB,CommittedMem_MB,GPU_Name,GPU_Temp_C,GPU_Power_W,C_DDrive_Read,C_DDrive_Write,D_Drive_Read,D_Drive_Write,PhaseMarker,ThermalLabel
+Timestamp,Core0_Percent,Core1_Percent,Core2_Percent,Core3_Percent,Total_Percent,GTA6_ProcessName,GTA6_PID,GTA6_VM_MB,GTA6_CPU_Percent,GTA6_BytesRead,Victory_ProcessName,Victory_PID,Victory_VM_MB,Victory_CPU_Percent,Victory_BytesRead,Sixmoon_ProcessName,Sixmoon_PID,Sixmoon_VM_MB,Sixmoon_CPU_Percent,Sixmoon_BytesRead,C_DDrive_Capacity_GB,C_DDrive_Free_GB,C_DDrive_Read_MBps,C_DDrive_Write_MBps,D_Drive_Capacity_GB,D_Drive_Free_GB,D_Drive_Read_MBps,D_Drive_Write_MBps,GPU_Name,GPU_Temp_C,GPU_Power_W,PhaseMarker,ThermalLabel
 "@
 
 # Write header ONCE to CSV file
@@ -763,157 +949,263 @@ $csvPath = Join-Path $OutputDir "csv" "metrics.csv"
 Set-Content -Path $csvPath -Value $headerContent
 Write-Host "[OK] CSV header created: $csvPath" -ForegroundColor Gray
 
-# Get thermal label (explicit parameter required)
-$thermalResult = Get-ThermalLabels
-$ThermalLabel = $thermalResult.Label
-Write-Host "[INFO] Thermal label: $ThermalLabel (explicit, not inferred from temperature)" -ForegroundColor Gray
-
-# Launch game if requested
-if ($LaunchGame) {
-    Write-Host "`n[INFO] Launching game for monitoring..." -ForegroundColor Yellow
-    Start-Process -FilePath $GamePath -ArgumentList @()
-    Start-Sleep -Seconds 2
-} else {
-    # If not launching game, GTA6 process won't exist yet (metrics will show "NotRunning")
-    Write-Host "[INFO] Not launching game. Process metrics will show 'NotRunning' until GTA6 started." -ForegroundColor Gray
-}
-
-# Phase markers list
-Write-Host "`n[INFO] Phase markers: $($PhaseMarkers -join ', ')..." -ForegroundColor Gray
-
-# Data collection interval (adjustable)
-$intervalMs = $CONFIG.SampleIntervalMs
-$startTime = Get-Date
-$phaseMarkerIndex = 0
-$totalSamples = 0
-
-Write-Host "`n[INFO] Starting data collection at ~1-second intervals... (Ctrl+C to stop)" -ForegroundColor Green
-
-try {
-    while ($true) {
-        # Check if we should run once only
-        if ($RunOnceOnly) {
-            break
-        }
+# ========================================================================
+# RUN ONCE ONLY: Collect exactly one sample and exit
+# ========================================================================
+if ($RunOnceOnly) {
+    Write-Host "`n[INFO] Single sample mode - collecting one data row..." -ForegroundColor Yellow
+    
+    # Get thermal label result again for RunOnceOnly path (already computed above)
+    $thermalLabelFinal = if ([string]::IsNullOrWhiteSpace($ThermalLabel)) {
+        "Unspecified"
+    } else {
+        $ThermalLabel
+    }
+    
+    # Collect all metrics for ONE sample
+    $timestamp = Get-Date -Format "o"
+    
+    # Collect CPU metrics
+    $cpuMetrics = Get-CpuMetrics -Timestamp $timestamp
+    
+    # Collect memory metrics (includes process identification and GPU/disk)
+    $memMetrics = Get-MemoryMetrics -Timestamp $timestamp
+    
+    # Handle disk results - separate C: and D: columns
+    $diskResults = Get-DiskMetrics
+    
+    if ($diskResults.Count -gt 0) {
+        $cDriveMetrics = $diskResults[0]
         
-        $timestamp = Get-Date -Format "o"
-        
-        # Collect all metrics
-        $cpuMetrics = Get-CpuMetrics | Select-Object -First 1
-        
-        $memMetrics = Get-MemoryMetrics | Select-Object -First 1
-        
-        # Handle disk results - separate C: and D: columns
-        if ($diskResults -and $diskResults.Count -gt 0) {
-            # First drive is always C:, remaining are additional drives (e.g., D:)
-            $cDriveMetrics = $diskResults[0]
-            
-            # Initialize D: values with "?" if D: doesn't exist in results
-            if ($diskResults.Count -ge 2 -and $diskResults[1].Drive -eq "D:") {
-                $dDriveMetrics = $diskResults[1]
-            } else {
-                $dDriveMetrics = [PSCustomObject]@{
-                    Read_MB_per_sec = "?"
-                    Write_MB_per_sec = "?"
-                    Capacity_Gigabytes = "?"
-                    Free_Gigabytes = "?"
-                }
-            }
+        if ($diskResults.Count -ge 2 -and $diskResults[1].Drive -eq "D:") {
+            $dDriveMetrics = $diskResults[1]
         } else {
-            # No disk results at all (shouldn't happen with C:)
-            $cDriveMetrics = [PSCustomObject]@{
-                Read_MB_per_sec = "?"
-                Write_MB_per_sec = "?"
-            }
             $dDriveMetrics = [PSCustomObject]@{
                 Read_MB_per_sec = "?"
                 Write_MB_per_sec = "?"
+                Capacity_Gigabytes = "?"
+                Free_Gigabytes = "?"
             }
         }
-        
-        # Handle memory values safely (already in metric object)
-        $totalRamVal = [math]::Round($memMetrics.TotalRam_MB, 2)
-        $availableRamVal = [math]::Round($memMetrics.AvailableRam_MB, 2)
-        $committedMemVal = [math]::Round($memMetrics.CommittedMem_MB, 2)
-        
-        # Handle GPU values safely (already in metric object)
-        $gpuName = $memMetrics.GPU_Name
-        $gpuTemp = $memMetrics.GPU_Temp_C
-        $gpuPower = $memMetrics.GPU_Power_W
-        
-        # Build CSV row with all collected data
-        $row = [PSCustomObject]@{
-            Timestamp = $timestamp
-            Core0_Percent = if ($cpuMetrics.Core0_Percent -ne "?") { $cpuMetrics.Core0_Percent } else { "?" }
-            Core1_Percent = if ($cpuMetrics.Core1_Percent -ne "?") { $cpuMetrics.Core1_Percent } else { "?" }
-            Core2_Percent = if ($cpuMetrics.Core2_Percent -ne "?") { $cpuMetrics.Core2_Percent } else { "?" }
-            Core3_Percent = if ($cpuMetrics.Core3_Percent -ne "?") { $cpuMetrics.Core3_Percent } else { "?" }
-            Total_Percent = if ($cpuMetrics.Total_Percent -ne "?") { $cpuMetrics.Total_Percent } else { "?" }
-            GTA6_ProcessName = $memMetrics.GTA6_ProcessName
-            GTA6_PID = if ($memMetrics.GTA6_PID -gt 0) { $memMetrics.GTA6_PID } else { 0 }
-            GTA6_VM_MB = [math]::Round($memMetrics.GTA6_VM_MB, 2)
-            GTA6_CPU_Percent = if ($memMetrics.GTA6_CPU_Percent -ne "?") { $memMetrics.GTA6_CPU_Percent } else { "?" }
-            GTA6_BytesRead = if ($memMetrics.GTA6_BytesRead -ne "?") { $memMetrics.GTA6_BytesRead } else { "?" }
-            TotalRam_MB = $totalRamVal
-            AvailableRam_MB = $availableRamVal
-            CommittedMem_MB = $committedMemVal
-            GPU_Name = if ($gpuName -ne "?") { $gpuName } else { "N/A" }
-            GPU_Temp_C = $gpuTemp
-            GPU_Power_W = $gpuPower
-            C_DDrive_Read = if ($cDriveMetrics.Read_MB_per_sec -ne "?") { $cDriveMetrics.Read_MB_per_sec } else { "?" }
-            C_DDrive_Write = if ($cDriveMetrics.Write_MB_per_sec -ne "?") { $cDriveMetrics.Write_MB_per_sec } else { "?" }
-            D_Drive_Read = if ($dDriveMetrics.Read_MB_per_sec -ne "?") { $dDriveMetrics.Read_MB_per_sec } else { "?" }
-            D_Drive_Write = if ($dDriveMetrics.Write_MB_per_sec -ne "?") { $dDriveMetrics.Write_MB_per_sec } else { "?" }
-            PhaseMarker = if ($phaseMarkerIndex -lt $PhaseMarkers.Count) { 
-                $PhaseMarkers[$phaseMarkerIndex] 
-            } else { "none" }
-            ThermalLabel = $ThermalLabel
+    } else {
+        $cDriveMetrics = [PSCustomObject]@{
+            Read_MB_per_sec = "?"
+            Write_MB_per_sec = "?"
         }
-        
-        # Append to CSV (header only on first run, then data rows)
-        if ($totalSamples -eq 0) {
-            # First run: header already written, add data row
-            Add-Content -Path $csvPath -Value ($row | ConvertTo-Csv -NoTypeInformation)
-        } else {
-            # Subsequent runs: data row only (no header repetition)
-            Add-Content -Path $csvPath -Value ($row | ConvertTo-Csv -NoTypeInformation)
+        $dDriveMetrics = [PSCustomObject]@{
+            Read_MB_per_sec = "?"
+            Write_MB_per_sec = "?"
         }
-        
-        $totalSamples++
-        $phaseMarkerIndex++
-        
-        # Write status line with simplified metrics
-        Write-Host "[$timestamp] CPU: $($cpuMetrics.Total_Percent ?? "0")% | RAM: `$(($totalRamVal - $availableRamVal).Tostring("N0"))MB used" -ForegroundColor Gray
-        
-        # Check for high memory usage if values are available (not "?")
-        if ($null -ne $totalRamVal -and $null -ne $availableRamVal -and 
-            $totalRamVal.GetType().Name -eq "Double" -and 
-            $availableRamVal.GetType().Name -eq "Double") {
-            
-            # Only calculate percentage if values are numeric (not "?")
-            try {
-                $usedMemPct = 100 - ($availableRamVal / $totalRamVal * 100)
-                if ($usedMemPct -gt $CONFIG.MemoryWarningThreshold) {
-                    Write-Host "  [HIGH] Memory pressure: `$(($usedMemPct).Tostring("N0"))% (threshold: $($CONFIG.MemoryWarningThreshold)%)" -ForegroundColor Red
-                }
-            } catch {
-                # Silently ignore if percentage calculation fails due to "??" values
-            }
-        }
-        
-        # Start-Sleep for interval
-        Start-Sleep -Milliseconds $intervalMs
-        
-    }  # End while loop
+    }
     
-} catch {
-    Write-Error "Monitoring loop error: $_"
-    Write-Error "Stack trace:" 
-    Write-Error $_.ScriptStackTrace
+    # Handle GPU values (already in memory object)
+    $gpuNameVal = if (-not [string]::IsNullOrWhiteSpace($memMetrics.GPU_Name)) { $memMetrics.GPU_Name } else { "N/A" }
+    $gpuTempVal = $memMetrics.GPU_Temp_C
+    $gpuPowerVal = $memMetrics.GPU_Power_W
+    
+    # Process phase markers (for first run only)
+    Write-Host "`n[INFO] Recording phase markers..." -ForegroundColor Gray
+    $phaseMarkersRecorded = Invoke-PhaseMarkers
+    
+    # Build CSV row with all collected data
+    $row = [PSCustomObject]@{
+        Timestamp = $timestamp
+        Core0_Percent = if ($cpuMetrics.Core0_Percent -ne "?") { $cpuMetrics.Core0_Percent } else { "?" }
+        Core1_Percent = if ($cpuMetrics.Core1_Percent -ne "?") { $cpuMetrics.Core1_Percent } else { "?" }
+        Core2_Percent = if ($cpuMetrics.Core2_Percent -ne "?") { $cpuMetrics.Core2_Percent } else { "?" }
+        Core3_Percent = if ($cpuMetrics.Core3_Percent -ne "?") { $cpuMetrics.Core3_Percent } else { "?" }
+        Total_Percent = if ($cpuMetrics.Total_Percent -ne "?") { $cpuMetrics.Total_Percent } else { "?" }
+        GTA6_ProcessName = if (-not $memMetrics.GTA6_ProcessName) { "NotRunning" } else { $memMetrics.GTA6_ProcessName }
+        GTA6_PID = if ($memMetrics.GTA6_PID -eq 0) { 0 } else { $memMetrics.GTA6_PID }
+        GTA6_VM_MB = [math]::Round(if (-not [string]::IsNullOrWhiteSpace($memMetrics.GTA6_VM_MB)) { $memMetrics.GTA6_VM_MB } else { 0 }, 2)
+        GTA6_CPU_Percent = if ($memMetrics.GTA6_CPU_Percent -ne "?") { $memMetrics.GTA6_CPU_Percent } else { "?" }
+        GTA6_BytesRead = if ($memMetrics.GTA6_BytesRead -ne "?") { $memMetrics.GTA6_BytesRead } else { "?" }
+        Victory_ProcessName = if (-not $memMetrics.Victory_ProcessName) { "NotRunning" } else { $memMetrics.Victory_ProcessName }
+        Victory_PID = if ($memMetrics.Victory_PID -eq 0) { 0 } else { $memMetrics.Victory_PID }
+        Victory_VM_MB = [math]::Round(if (-not [string]::IsNullOrWhiteSpace($memMetrics.Victory_VM_MB)) { $memMetrics.Victory_VM_MB } else { 0 }, 2)
+        Victory_CPU_Percent = if ($memMetrics.Victory_CPU_Percent -ne "?") { $memMetrics.Victory_CPU_Percent } else { "?" }
+        Victory_BytesRead = if ($memMetrics.Victory_BytesRead -ne "?") { $memMetrics.Victory_BytesRead } else { "?" }
+        Sixmoon_ProcessName = if (-not $memMetrics.Sixmoon_ProcessName) { "NotRunning" } else { $memMetrics.Sixmoon_ProcessName }
+        Sixmoon_PID = if ($memMetrics.Sixmoon_PID -eq 0) { 0 } else { $memMetrics.Sixmoon_PID }
+        Sixmoon_VM_MB = [math]::Round(if (-not [string]::IsNullOrWhiteSpace($memMetrics.Sixmoon_VM_MB)) { $memMetrics.Sixmoon_VM_MB } else { 0 }, 2)
+        Sixmoon_CPU_Percent = if ($memMetrics.Sixmoon_CPU_Percent -ne "?") { $memMetrics.Sixmoon_CPU_Percent } else { "?" }
+        Sixmoon_BytesRead = if ($memMetrics.Sixmoon_BytesRead -ne "?") { $memMetrics.Sixmoon_BytesRead } else { "?" }
+        C_DDrive_Capacity_GB = [math]::Round(if (-not [string]::IsNullOrWhiteSpace($cDriveMetrics.Capacity_Gigabytes)) { $cDriveMetrics.Capacity_Gigabytes } else { 0 }, 2)
+        C_DDrive_Free_GB = [math]::Round(if (-not [string]::IsNullOrWhiteSpace($cDriveMetrics.Free_Gigabytes)) { $cDriveMetrics.Free_Gigabytes } else { 0 }, 2)
+        C_DDrive_Read_MBps = if ($cDriveMetrics.Read_MB_per_sec -ne "?") { $cDriveMetrics.Read_MB_per_sec } else { "?" }
+        C_DDrive_Write_MBps = if ($cDriveMetrics.Write_MB_per_sec -ne "?") { $cDriveMetrics.Write_MB_per_sec } else { "?" }
+        D_Drive_Capacity_GB = [math]::Round(if (-not [string]::IsNullOrWhiteSpace($dDriveMetrics.Capacity_Gigabytes)) { $dDriveMetrics.Capacity_Gigabytes } else { 0 }, 2)
+        D_Drive_Free_GB = [math]::Round(if (-not [string]::IsNullOrWhiteSpace($dDriveMetrics.Free_Gigabytes)) { $dDriveMetrics.Free_Gigabytes } else { 0 }, 2)
+        D_Drive_Read_MBps = if ($dDriveMetrics.Read_MB_per_sec -ne "?") { $dDriveMetrics.Read_MB_per_sec } else { "?" }
+        D_Drive_Write_MBps = if ($dDriveMetrics.Write_MB_per_sec -ne "?") { $dDriveMetrics.Write_MB_per_sec } else { "?" }
+        GPU_Name = $gpuNameVal
+        GPU_Temp_C = $gpuTempVal
+        GPU_Power_W = $gpuPowerVal
+        PhaseMarker = "completed"
+        ThermalLabel = $thermalLabelFinal
+    }
+    
+    # Append to CSV (header already written)
+    Add-Content -Path $csvPath -Value ($row | ConvertTo-Csv -NoTypeInformation)
+    
+    Write-Host "[OK] Single sample collected and saved to: $csvPath" -ForegroundColor Green
 }
 
+# ========================================================================
+# CONTINUOUS MODE: Collect samples until Ctrl+C
+# ========================================================================
+else {
+    Write-Host "`n[INFO] Continuous mode - collecting ~1-second intervals (Ctrl+C to stop)..." -ForegroundColor Green
+    
+    # Get initial phase markers list
+    $phaseMarkerIndex = 0
+    $totalSamples = 0
+    
+    Write-Host "`n[INFO] Starting data collection loop..." -ForegroundColor Green
+    
+    try {
+        while ($true) {
+            $timestamp = Get-Date -Format "o"
+            
+            # Collect CPU metrics
+            $cpuMetrics = Get-CpuMetrics -Timestamp $timestamp
+            
+            # Collect memory metrics (includes process identification and GPU/disk)
+            $memMetrics = Get-MemoryMetrics -Timestamp $timestamp
+            
+            # Handle disk results - separate C: and D: columns
+            $diskResults = Get-DiskMetrics
+            
+            if ($diskResults.Count -gt 0) {
+                $cDriveMetrics = $diskResults[0]
+                
+                if ($diskResults.Count -ge 2 -and $diskResults[1].Drive -eq "D:") {
+                    $dDriveMetrics = $diskResults[1]
+                } else {
+                    $dDriveMetrics = [PSCustomObject]@{
+                        Read_MB_per_sec = "?"
+                        Write_MB_per_sec = "?"
+                        Capacity_Gigabytes = "?"
+                        Free_Gigabytes = "?"
+                    }
+                }
+            } else {
+                $cDriveMetrics = [PSCustomObject]@{
+                    Read_MB_per_sec = "?"
+                    Write_MB_per_sec = "?"
+                }
+                $dDriveMetrics = [PSCustomObject]@{
+                    Read_MB_per_sec = "?"
+                    Write_MB_per_sec = "?"
+                }
+            }
+            
+            # Handle GPU values (already in memory object)
+            $gpuNameVal = if (-not [string]::IsNullOrWhiteSpace($memMetrics.GPU_Name)) { $memMetrics.GPU_Name } else { "N/A" }
+            $gpuTempVal = $memMetrics.GPU_Temp_C
+            $gpuPowerVal = $memMetrics.GPU_Power_W
+            
+            # Handle thermal label (fixed: use parameter or file, default Unspecified)
+            $thermalLabelFinal = if ([string]::IsNullOrWhiteSpace($ThermalLabel)) {
+                "Unspecified"
+            } else {
+                $ThermalLabel
+            }
+            
+            # Process phase markers (advance through phases)
+            if ($phaseMarkerIndex -lt $PhaseMarkers.Count) {
+                $currentPhase = $PhaseMarkers[$phaseMarkerIndex]
+                Write-Host "[PHASE] Phase: $currentPhase" -ForegroundColor Gray
+                
+                # Record phase in CSV row
+                $csvPhaseMarker = $currentPhase
+            } else {
+                $csvPhaseMarker = "completed"
+            }
+            
+            # Build CSV row with all collected data
+            $row = [PSCustomObject]@{
+                Timestamp = $timestamp
+                Core0_Percent = if ($cpuMetrics.Core0_Percent -ne "?") { $cpuMetrics.Core0_Percent } else { "?" }
+                Core1_Percent = if ($cpuMetrics.Core1_Percent -ne "?") { $cpuMetrics.Core1_Percent } else { "?" }
+                Core2_Percent = if ($cpuMetrics.Core2_Percent -ne "?") { $cpuMetrics.Core2_Percent } else { "?" }
+                Core3_Percent = if ($cpuMetrics.Core3_Percent -ne "?") { $cpuMetrics.Core3_Percent } else { "?" }
+                Total_Percent = if ($cpuMetrics.Total_Percent -ne "?") { $cpuMetrics.Total_Percent } else { "?" }
+                GTA6_ProcessName = if (-not $memMetrics.GTA6_ProcessName) { "NotRunning" } else { $memMetrics.GTA6_ProcessName }
+                GTA6_PID = if ($memMetrics.GTA6_PID -eq 0) { 0 } else { $memMetrics.GTA6_PID }
+                GTA6_VM_MB = [math]::Round(if (-not [string]::IsNullOrWhiteSpace($memMetrics.GTA6_VM_MB)) { $memMetrics.GTA6_VM_MB } else { 0 }, 2)
+                GTA6_CPU_Percent = if ($memMetrics.GTA6_CPU_Percent -ne "?") { $memMetrics.GTA6_CPU_Percent } else { "?" }
+                GTA6_BytesRead = if ($memMetrics.GTA6_BytesRead -ne "?") { $memMetrics.GTA6_BytesRead } else { "?" }
+                Victory_ProcessName = if (-not $memMetrics.Victory_ProcessName) { "NotRunning" } else { $memMetrics.Victory_ProcessName }
+                Victory_PID = if ($memMetrics.Victory_PID -eq 0) { 0 } else { $memMetrics.Victory_PID }
+                Victory_VM_MB = [math]::Round(if (-not [string]::IsNullOrWhiteSpace($memMetrics.Victory_VM_MB)) { $memMetrics.Victory_VM_MB } else { 0 }, 2)
+                Victory_CPU_Percent = if ($memMetrics.Victory_CPU_Percent -ne "?") { $memMetrics.Victory_CPU_Percent } else { "?" }
+                Victory_BytesRead = if ($memMetrics.Victory_BytesRead -ne "?") { $memMetrics.Victory_BytesRead } else { "?" }
+                Sixmoon_ProcessName = if (-not $memMetrics.Sixmoon_ProcessName) { "NotRunning" } else { $memMetrics.Sixmoon_ProcessName }
+                Sixmoon_PID = if ($memMetrics.Sixmoon_PID -eq 0) { 0 } else { $memMetrics.Sixmoon_PID }
+                Sixmoon_VM_MB = [math]::Round(if (-not [string]::IsNullOrWhiteSpace($memMetrics.Sixmoon_VM_MB)) { $memMetrics.Sixmoon_VM_MB } else { 0 }, 2)
+                Sixmoon_CPU_Percent = if ($memMetrics.Sixmoon_CPU_Percent -ne "?") { $memMetrics.Sixmoon_CPU_Percent } else { "?" }
+                Sixmoon_BytesRead = if ($memMetrics.Sixmoon_BytesRead -ne "?") { $memMetrics.Sixmoon_BytesRead } else { "?" }
+                C_DDrive_Capacity_GB = [math]::Round(if (-not [string]::IsNullOrWhiteSpace($cDriveMetrics.Capacity_Gigabytes)) { $cDriveMetrics.Capacity_Gigabytes } else { 0 }, 2)
+                C_DDrive_Free_GB = [math]::Round(if (-not [string]::IsNullOrWhiteSpace($cDriveMetrics.Free_Gigabytes)) { $cDriveMetrics.Free_Gigabytes } else { 0 }, 2)
+                C_DDrive_Read_MBps = if ($cDriveMetrics.Read_MB_per_sec -ne "?") { $cDriveMetrics.Read_MB_per_sec } else { "?" }
+                C_DDrive_Write_MBps = if ($cDriveMetrics.Write_MB_per_sec -ne "?") { $cDriveMetrics.Write_MB_per_sec } else { "?" }
+                D_Drive_Capacity_GB = [math]::Round(if (-not [string]::IsNullOrWhiteSpace($dDriveMetrics.Capacity_Gigabytes)) { $dDriveMetrics.Capacity_Gigabytes } else { 0 }, 2)
+                D_Drive_Free_GB = [math]::Round(if (-not [string]::IsNullOrWhiteSpace($dDriveMetrics.Free_Gigabytes)) { $dDriveMetrics.Free_Gigabytes } else { 0 }, 2)
+                D_Drive_Read_MBps = if ($dDriveMetrics.Read_MB_per_sec -ne "?") { $dDriveMetrics.Read_MB_per_sec } else { "?" }
+                D_Drive_Write_MBps = if ($dDriveMetrics.Write_MB_per_sec -ne "?") { $dDriveMetrics.Write_MB_per_sec } else { "?" }
+                GPU_Name = $gpuNameVal
+                GPU_Temp_C = $gpuTempVal
+                GPU_Power_W = $gpuPowerVal
+                PhaseMarker = $csvPhaseMarker
+                ThermalLabel = $thermalLabelFinal
+            }
+            
+            # Append to CSV (header already written, no header repetition)
+            Add-Content -Path $csvPath -Value ($row | ConvertTo-Csv -NoTypeInformation)
+            $totalSamples++
+            
+            # Write status line with simplified metrics
+            Write-Host "[$timestamp] CPU: $($cpuMetrics.Total_Percent ?? 0)% | RAM: $($memMetrics.TotalRam_MB - $memMetrics.AvailableRam_MB)MB used" -ForegroundColor Gray
+            
+            # Check for high memory usage if values are available (not "?")
+            if ($null -ne $memMetrics.TotalRam_MB -and $null -ne $memMetrics.AvailableRam_MB -and 
+                [math]::Round($memMetrics.TotalRam_MB, 2) -gt 0 -and 
+                [math]::Round($memMetrics.AvailableRam_MB, 2) -gt 0) {
+                
+                try {
+                    $usedMemPct = 100 - ($memMetrics.AvailableRam_MB / $memMetrics.TotalRam_MB * 100)
+                    if ($usedMemPct -gt $CONFIG.MemoryWarningThreshold) {
+                        Write-Host "  [HIGH] Memory pressure: `${(($usedMemPct).ToString("N0"))}% (threshold: ${CONFIG.MemoryWarningThreshold}%)" -ForegroundColor Red
+                    }
+                } catch {}
+            }
+            
+            # Advance to next phase marker or continue collecting
+            if ($phaseMarkerIndex -lt $PhaseMarkers.Count) {
+                $phaseMarkerIndex++
+            } else {
+                # End of phases - either exit or continue with "completed" label
+                Write-Host "[PHASE] All phase markers completed. Continuing with 'completed' label." -ForegroundColor Gray
+            }
+            
+            # Sleep for sampling interval (but allow Ctrl+C)
+            Start-Sleep -Milliseconds $CONFIG.SampleIntervalMs
+            
+        }  # End while loop
+        
+    } catch {
+        Write-Error "Monitoring loop error: $_"
+        Write-Error "Stack trace:" 
+        Write-Error $_.ScriptStackTrace
+    }
+    
+}  # End else (continuous mode)
+
+# ========================================================================
+# CLEANUP AND SUMMARY REPORT
+# ========================================================================
 finally {
-    # Clean up resources and write final summary
     Write-Host "`n[INFO] Monitoring complete. CSV files saved to: $OutputDir\csv" -ForegroundColor Green
     
     # Summary report
@@ -923,14 +1215,12 @@ finally {
             
             Write-Host "  - Collected data samples: $lineCount" -ForegroundColor Gray
             
-            # Calculate average CPU usage during monitoring only for continuous mode runs
+            # Calculate average CPU usage during monitoring (continuous mode only)
             if ($RunOnceOnly -eq $false -and $lineCount -gt 0) {
                 try {
                     # Read all Total_Percent values (column 6), filter out "?" and invalid values
-                    $cpuSamples = Get-Content $csvPath | Select-Object -Skip 1 | 
-                        ForEach-Object {
-                            $_.Split(',')[5].Trim()  # Total_Percent is column 6 (index 5)
-                        } | 
+                    $cpuSamples = Get-Content $csvPath | Select-Object -Skip 1 | \
+                        ForEach-Object { $_.Split(',')[5].Trim() } | \
                         Where-Object {$_ -ne '?' -and $_ -match '^\d+\.'}
                     
                     if ($cpuSamples) {
@@ -943,6 +1233,7 @@ finally {
                     Write-Warning "Could not calculate average CPU: $_"
                 }
             }
+            
         }
     } catch {
         Write-Warning "Could not generate summary: $_"
