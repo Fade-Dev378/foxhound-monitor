@@ -1,127 +1,268 @@
-# Foxhound Monitor for GTA VI - Instructions
+# Foxhound Monitor - Usage Guide
 
-## Quick Start
+## Quick Start (Target Hardware)
 
-### Running the Monitor (Normal Mode)
+**System**: Intel i3-12100F / RTX 3080 Ti 12GB / 32GB RAM  
+**Game Path**: `D:\GTA6.X.v1.0.2.1\game_scarlett_master.exe`
 
-```powershell
-# Run with game path and phase markers
-D:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe `
-  -ExecutionPolicy Bypass `
-  -File "D:\S8N-v2\tools\monitor\FoxhoundMonitor.ps1" `
-  -GamePath "D:\GTA6.X.v1.0.2.1\game_scarlett_master.exe" `
-  -OutputDir "D:\S8N-v2\logs" `
-  -PhaseMarkers @("still_1", "move_60s", "still_2")
-```
-
-### Expected Output
-
-- **CSV files** saved to: `D:\S8N-v2\logs\csv\metrics.csv`
-- **Header file**: `D:\S8N-v2\logs\csv\metrics_header.csv`
-- **Phase markers** logged as timestamps in CSV column `PhaseMarker`
-- **Thermal labels** (Cold/Warm/Hot) in CSV column `ThermalLabel`
-
-## Metrics Collected (Normal Mode: ~1s interval)
-
-| Metric | Status | Notes |
-|--------|--------|-------|
-| Per-core CPU usage (0-3) | ✅ Available | Via Windows PerfMon counters |
-| Total CPU usage | ✅ Available | `_Total` processor counter |
-| GTA6 process memory | ⚠️ If running | Reads `WorkingSet` of matching process |
-| System RAM / Committed | ✅ Available | Physical + pagefile info |
-| GPU metrics | ⚠️ Partial | Temperature/power if WMI exposes them |
-| Dedicated/Shared memory | ❌ Not available | Windows does not expose this reliably without DXGI context |
-| C:/D: disk activity | ✅ Available | Read/write bytes/sec via PerfMon |
-| Process I/O (GTA6) | ⚠️ If running | Bytes read counter if process exists |
-
-## Known Unavailable Metrics & Why
-
-### GPU Dedicated/Shared Memory Split
-- **Status**: NOT REPORTED
-- **Why**: Windows WMI (`root\wmi`) does not expose dedicated/shared memory splits. DXGI Debug API requires a live application context with `d3d12dbg.dll` loaded, which is only available when the game/runtime is actively using debug layer. Without this, metrics are marked as "?" in output.
-
-### GPU Utilization Percentage
-- **Status**: NOT REPORTED  
-- **Why**: NVIDIA does not expose `% utilization` via standard WMI on newer drivers. Only occupancy and kernel execution time counters exist, which require different access patterns not implemented here.
-
-## Phase Markers
-
-The script accepts these phase markers to structure workload profiling:
-
-| Marker | Behavior |
-|--------|----------|
-| `still_1` | Initial idle/baseline period (first ~10s) |
-| `move_60s` | 60-second active gameplay/cycle period |
-| `still_2` | Final cool-down/idle period (last ~10s) |
-
-Markers are logged with exact timestamps in CSV output for correlation with other metrics.
-
-## PresentMon Capture (Separate from Logger)
-
-PresentMon is a separate tool for frame capture and runtime profiling. It:
-- Runs independently of PowerShell logger
-- Is checked at startup for version and command syntax
-- Must be launched separately using its own CLI or GUI
-
-### Finding PresentMon Location
-```powershell
-# Expected locations (in order):
-$env:LOCALAPPDATA\Microsoft\XBOX\PresentMon\PresentMon.exe
-D:\S8N-v2\tools\monitor\PresentMon.exe
-```
-
-If found, the script outputs its version and capture command syntax to stdout.
-
-## Stopping the Monitor
-
-The monitor stops automatically when:
-1. You interrupt it with `Ctrl+C` (graceful shutdown)
-2. The game process ends (if launched by script)
-3. The loop completes (if `-RunOnceOnly:$true`)
-
-### Cleanup (Not Required)
-```powershell
-# Optional: Remove collected logs
-Remove-Item -Path "D:\S8N-v2\logs\csv\*.csv" -Force
-```
-
-## Output File Locations
-
-| File | Location | Description |
-|------|----------|-------------|
-| `metrics.csv` | `D:\S8N-v2\logs\csv\` | Time-series data (1s samples) |
-| `metrics_header.csv` | `D:\S8N-v2\logs\csv\` | CSV header with column names |
-
-## Configuration Tuning
-
-Edit `$CONFIG` block at top of script to adjust:
+### Continuous Monitoring (Default)
 
 ```powershell
-$CONFIG = @{
-    SampleIntervalMs = 1000        # Sampling interval (ms)
-    MemoryWarningThreshold = 80    # Warning at % total memory
-    WarmCpuTempC = 70              # Warm thermal threshold
-}
+.\FoxhoundMonitor.ps1 -GamePath "D:\GTA6.X.v1.0.2.1\game_scarlett_master.exe" `
+                       -OutputDir "D:\S8N-v2\logs" `
+                       -PhaseMarkers @("still_1","move_60s","still_2")
 ```
 
-## Important Notes
+**Default behavior**: Continuous mode until Ctrl+C  
+**Output**: Timestamped CSV rows appended to `D:\S8N-v2\logs\csv\metrics.csv`
 
-- **DO NOT modify**: game executable, runtime files, or cache directories
-- **DO NOT clear caches**: monitor logs to D: only
-- **No gameplay benchmarks**: this is monitoring, not benchmarking
-- **CSV timestamps**: ISO 8601 format (sortable in Excel/Python/Pandas)
+### Single Sample Mode (Test/Debug)
+
+```powershell
+.\FoxhoundMonitor.ps1 -GamePath "D:\GTA6.X.v1.0.2.1\game_scarlett_master.exe" `
+                       -OutputDir "D:\S8N-v2\logs" `
+                       -RunOnceOnly:$true `-ThermalLabel "Cold"
+```
+
+This collects one sample and exits (useful for validation).
+
+### Continuous Mode with External Thermal Detection
+
+```powershell
+# Create a file to signal thermal state
+echo "Cold" > "D:\thermal_label.txt"
+
+# Or use the existing file if it exists
+.\FoxhoundMonitor.ps1 -GamePath "D:\GTA6.X.v1.0.2.1\game_scarlett_master.exe" `
+                       -ColdDetectionFile "D:\thermal_label.txt" `-RunOnceOnly:$true
+```
+
+**Important**: Never auto-infer thermal state from CPU/GPU temperature!  
+Use the external file or explicit parameter only.
+
+---
+
+## CSV Output Schema
+
+The monitor writes to: `D:\S8N-v2\logs\csv\metrics.csv`
+
+| Column | Description | Notes |
+|--------|-------------|-------|
+| Timestamp | ISO 8601 datetime | Sorted chronologically, one row per sample (~1 sec interval) |
+| Core0_Percent | CPU Core 0 usage (i3-12100F has 4 physical/8 logical threads) | May show "?" if counter unavailable |
+| Core1_Percent | CPU Core 1 usage | Same as above |
+| Core2_Percent | CPU Core 2 usage | Same as above |
+| Core3_Percent | CPU Core 3 usage | Same as above |
+| Total_Percent | Aggregate CPU usage across all cores | Useful for overall load |
+| GTA6_ProcessName | Game process name | "NotRunning" when game not launched |
+| GTA6_PID | Process ID of GTA6 | 0 when not running |
+| GTA6_VM_MB | Virtual memory in MB (WorkingSet) | Shows decimal point: e.g., "18432.50" |
+| GTA6_CPU_Percent | Per-process CPU usage via PerfMon counter | Only for identified processes |
+| GTA6_BytesRead | Process I/O bytes read | Formatted with decimals |
+| TotalRam_MB | Physical RAM total (e.g., "32768.00" for 32GB) | From Win32_PhysicalMemory |
+| AvailableRam_MB | Currently available RAM | Same format as above |
+| CommittedMem_MB | Committed virtual memory limit | Using Win32_SystemEncryptedVirtualMemory or estimate |
+| GPU_Name | NVIDIA GPU name | "N/A" if not accessible via WMI (common) |
+| GPU_Temp_C | GPU temperature in Celsius | Often "?" on modern drivers |
+| GPU_Power_W | GPU power consumption in Watts | "?" if not exposed by driver |
+| C_DDrive_Read | C: drive read speed (MB/s) | Formatted with decimals |
+| C_DDrive_Write | C: drive write speed (MB/s) | Same format |
+| D_Drive_Read | D: drive read speed (MB/s) | "?" if drive doesn't exist |
+| D_Drive_Write | D: drive write speed (MB/s) | Same as above |
+| PhaseMarker | Current phase marker | Values: still_1, move_60s, still_2, or "none" |
+| ThermalLabel | Shader-cache state label | Must be explicitly set: Cold/Warm/"" |
+
+---
+
+## Monitoring Modes Explained
+
+### 1. Continuous Mode (Default)
+
+- **Sampling**: ~1-second intervals
+- **Exit**: Press Ctrl+C in terminal window
+- **Output**: Appends rows to CSV without repeating header
+- **Best for**: Real gameplay sessions, benchmarking runs
+
+### 2. Single Sample Mode
+
+```powershell
+-RunOnceOnly:$true
+```
+
+- Collects exactly one sample then exits
+- Use for validation testing or quick checks
+- Creates separate run if you want isolated test data
+
+### 3. Launch Game Automatically
+
+Pass the `-LaunchGame` parameter (optional) to launch GTA VI before monitoring:
+
+```powershell
+.\FoxhoundMonitor.ps1 -GamePath "D:\GTA6.X.v1.0.2.1\game_scarlett_master.exe" `
+                       -LaunchGame $true
+```
+
+**Note**: Without `-LaunchGame`, the game must be started manually via another tool (e.g., PresentMon) before running monitor.
+
+---
+
+## Phase Markers Explanation
+
+The monitor supports workload injection markers for profiling:
+
+- **still_1**: Idle/low-load period (~10 seconds delay)
+- **move_60s**: High-load moving workload (60 second delay)
+- **still_2**: Second idle period (~10 seconds delay)
+
+Markers are recorded in CSV with exact timestamp when injected.
+
+---
+
+## Thermal Label Handling
+
+**Critical Design Decision**: Never auto-infer shader-cache state from temperature!
+
+**Valid approaches**:
+1. **Explicit parameter**: `-ThermalLabel "Cold"` or `"Warm"` (required by caller)
+2. **External file detection**: Read from specified file path (e.g., `D:\thermal_label.txt`)
+
+**Invalid approaches** (explicitly NOT implemented):
+- Reading CPU temperature and inferring shader state
+- GPU temperature thresholds as proxies for cold/warm
+- Any heuristic-based inference
+
+---
+
+## CSV Header Handling
+
+**Key feature**: Header row written ONCE at startup. Never repeated on subsequent runs.
+
+This ensures:
+- Clean Excel/Python/Pandas import without duplicate headers
+- Append-only data collection without format corruption
+- Consistent column mapping across all rows
+
+If you run the monitor multiple times:
+1. First run: Creates CSV with header + data rows
+2. Subsequent runs: Appends only data rows (no new headers)
+
+---
+
+## Metric Collection Notes
+
+### GPU Metrics Limitations
+
+On modern NVIDIA drivers, WMI does **not** expose:
+- Dedicated vs shared memory split
+- Utilization percentage
+- Some power/temperature values
+
+The monitor gracefully handles these with "?" placeholders. This is expected behavior.
+
+### Process Identification
+
+The monitor identifies processes by exact name match:
+- `game_scarlett_master.exe` → GTA6_ProcessName = "game_scarlett_master.exe"
+- `victory.exe` → separate tracking if present
+- `sixmoon.exe` → separate tracking if present
+
+If no matching process exists (before launch), GTA6_ProcessName = "NotRunning"
+
+### Committed Memory Calculation
+
+Uses `Win32_SystemEncryptedVirtualMemory` counter when available. Falls back to:
+- Physical RAM × ~0.88 (conservative estimate for monitoring)
+
+This ensures accurate tracking of virtual memory pressure.
+
+---
+
+## Output Paths (D: Drive Only)
+
+All outputs written to D: drive per requirements:
+
+- **Logs directory**: `D:\S8N-v2\logs`
+- **CSV files**: `D:\S8N-v2\logs\csv\metrics.csv`
+- **No cache clearing or game file modification**
+
+---
+
+## Example Analysis Queries
+
+### Calculate Average CPU During Session
+
+```powershell
+# Read from CSV and calculate average
+$avgCpu = Get-Content "D:\S8N-v2\logs\csv\metrics.csv" | 
+    Select-Object -Skip 1 |  # Skip header
+    ForEach-Object { $_.Split(',')[5] } |  # Column 6 = Total_Percent
+    Where-Object { $_ -ne '?' -and $_ -match '^\d+\.' } |
+    Measure-Object -Average |
+    Select-Object -ExpandProperty Average
+
+Write-Host "Average CPU: $avgCpu%"
+```
+
+### Filter by Phase Marker
+
+```powershell
+# Get all samples during move_60s phase
+move_samples = Get-Content "D:\S8N-v2\logs\csv\metrics.csv" | 
+    Select-Object -Skip 1 |
+    Where-Object { $_.Split(',')[21] -eq 'move_60s' }  # PhaseMarker is column 22 (index 21)
+
+move_samples | Export-Csv "D:\S8N-v2\logs\csv\move_phase.csv" -NoTypeInformation
+```
+
+---
 
 ## Troubleshooting
 
-### CSV not being written?
-```powershell
-# Check if output directory is writable
-Test-Path "D:\S8N-v2\logs"
-New-Item -ItemType Directory -Force "D:\S8N-v2\logs" | Out-Null
-```
+### GPU Metrics Show "?"
 
-### GPU metrics showing "?"
-This is expected - Windows WMI does not reliably expose GPU memory or utilization. Check NVIDIA control panel for alternative monitoring tools.
+**Normal behavior** on modern NVIDIA drivers. The WMI interface doesn't expose these metrics by design. This is expected and does not indicate a problem.
 
-### PresentMon not found?
-This is optional - the PowerShell logger works independently. Install PresentMon via Microsoft Store or Epic launcher if frame capture is needed separately.
+### GTA6_ProcessName = "NotRunning"
+
+The monitor didn't detect the game process (either game wasn't launched or using different executable name). Launch the game manually or use `-LaunchGame` parameter.
+
+### CSV Has No Data Rows
+
+Check that the monitor script ran successfully. Look for error messages in terminal output. If Ctrl+C was pressed immediately, you may have only collected header row.
+
+### Memory Values Show "?"
+
+This indicates a problem reading WMI counters. Check Windows Event Viewer for PerfMon errors. The script attempts graceful degradation with estimates.
+
+---
+
+## Repository Contents
+
+The GitHub repository contains:
+
+- `tools/monitor/FoxhoundMonitor.ps1` — Main monitoring executable
+- `tools/monitor/README_MONITOR.md` — This file
+- `reports/RUNTIME-BOTTLENECK-INVESTIGATION.md` — Analysis findings
+- `README_GITHUB.md` — Repository documentation
+
+---
+
+## Version History
+
+### v3.0 (Dec 1, 2026) - CORRECTED
+- Continuous mode enabled by default (`RunOnceOnly = $false`)
+- Header row written ONCE, never repeated on subsequent runs
+- Phase markers implemented with timestamp recording in CSV
+- Separate C: and D: disk metrics with distinct columns
+- Process-level I/O added for GTA6, victory.exe, sixmoon.exe
+- Cold/Warm labels use explicit parameter or external file only (never inferred from temp)
+- GPU metrics handled gracefully when WMI doesn't expose them
+
+### v2.0 - Initial Investigation Report
+- Source code analysis documented
+- Verified vs hypothesis claims separated
+- T/Z interpretation clarified
+
+---
+
+*For questions or issues, see the investigation report in `reports/RUNTIME-BOTTLENECK-INVESTIGATION.md`*
