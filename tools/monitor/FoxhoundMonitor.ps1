@@ -19,15 +19,18 @@ $processSpecs = @(
     @{ Key = 'Foxhound'; Name = 'victory' },
     @{ Key = 'Sixmoon'; Name = 'sixmoon' }
 )
-function Get-CounterValue {
-    param([string]$Path)
+function Get-CounterBatch {
+    param([string[]]$Paths)
+    $values = @{}
+    foreach ($path in $Paths) { $values[$path.ToLowerInvariant()] = '?' }
     try {
-        $sample = Get-Counter -Counter $Path -MaxSamples 1 -ErrorAction Stop
-        if ($sample -and $sample.CounterSamples.Count -gt 0) {
-            return [math]::Round([double]$sample.CounterSamples[0].CookedValue, 2)
+        $result = Get-Counter -Counter $Paths -MaxSamples 1 -ErrorAction Stop
+        $samples = @($result.CounterSamples)
+        for ($i = 0; $i -lt [math]::Min($Paths.Count,$samples.Count); $i++) {
+            $values[$Paths[$i].ToLowerInvariant()] = [math]::Round([double]$samples[$i].CookedValue, 2)
         }
     } catch {}
-    return '?'
+    return $values
 }
 function Get-ProcessSnapshot {
     param([string]$Name)
@@ -72,6 +75,21 @@ $columns -join ',' | Set-Content -LiteralPath $csvPath -Encoding UTF8
 $previousProcesses = @{}
 $previousTime = Get-Date
 $sampleNumber = 0
+$ramTotalMB = '?'
+try {
+    $osInfo = Get-CimInstance Win32_OperatingSystem
+    $ramTotalMB = [math]::Round(([double]$osInfo.TotalVisibleMemorySize * 1KB) / 1MB, 1)
+} catch {}
+$counterPaths = @(
+    '\Processor(_Total)\% Processor Time',
+    '\Processor(0)\% Processor Time','\Processor(1)\% Processor Time',
+    '\Processor(2)\% Processor Time','\Processor(3)\% Processor Time',
+    '\Processor(4)\% Processor Time','\Processor(5)\% Processor Time',
+    '\Processor(6)\% Processor Time','\Processor(7)\% Processor Time',
+    '\Memory\Available Bytes','\Memory\Committed Bytes','\Memory\Commit Limit',
+    '\LogicalDisk(C:)\Disk Read Bytes/sec','\LogicalDisk(C:)\Disk Write Bytes/sec',
+    '\LogicalDisk(D:)\Disk Read Bytes/sec','\LogicalDisk(D:)\Disk Write Bytes/sec'
+)
 Write-Host "Monitor started. CSV: $csvPath"
 Write-Host "Set phase file to still_1, move_60s, or still_2: $PhaseFile"
 Write-Host "CacheState is an operator label, never inferred. Ctrl+C stops."
@@ -89,26 +107,22 @@ try {
                 if ($candidate -in @('still_1','move_60s','still_2')) { $phase = $candidate }
             } catch {}
         }
-        $cpuTotal = Get-CounterValue '\Processor(_Total)\% Processor Time'
+        $counterValues = Get-CounterBatch -Paths $counterPaths
+        $cpuTotal = $counterValues['\processor(_total)\% processor time']
         $cpuLogical = @()
         for ($i = 0; $i -lt 8; $i++) {
-            $cpuLogical += Get-CounterValue ("\Processor($i)\% Processor Time")
+            $cpuLogical += $counterValues[("\processor(" + $i + ")\% processor time")]
         }
-        $ramTotalMB = '?'
-        try {
-            $os = Get-CimInstance Win32_OperatingSystem
-            $ramTotalMB = [math]::Round(([double]$os.TotalVisibleMemorySize * 1KB) / 1MB, 1)
-        } catch {}
-        $ramAvailable = Get-CounterValue '\Memory\Available Bytes'
+        $ramAvailable = $counterValues['\memory\available bytes']
         if ($ramAvailable -is [double] -or $ramAvailable -is [int]) { $ramAvailable = [math]::Round($ramAvailable / 1MB, 1) }
-        $committed = Get-CounterValue '\Memory\Committed Bytes'
+        $committed = $counterValues['\memory\committed bytes']
         if ($committed -is [double] -or $committed -is [int]) { $committed = [math]::Round($committed / 1MB, 1) }
-        $commitLimit = Get-CounterValue '\Memory\Commit Limit'
+        $commitLimit = $counterValues['\memory\commit limit']
         if ($commitLimit -is [double] -or $commitLimit -is [int]) { $commitLimit = [math]::Round($commitLimit / 1MB, 1) }
-        $cRead = Get-CounterValue '\LogicalDisk(C:)\Disk Read Bytes/sec'
-        $cWrite = Get-CounterValue '\LogicalDisk(C:)\Disk Write Bytes/sec'
-        $dRead = Get-CounterValue '\LogicalDisk(D:)\Disk Read Bytes/sec'
-        $dWrite = Get-CounterValue '\LogicalDisk(D:)\Disk Write Bytes/sec'
+        $cRead = $counterValues['\logicaldisk(c:)\disk read bytes/sec']
+        $cWrite = $counterValues['\logicaldisk(c:)\disk write bytes/sec']
+        $dRead = $counterValues['\logicaldisk(d:)\disk read bytes/sec']
+        $dWrite = $counterValues['\logicaldisk(d:)\disk write bytes/sec']
         foreach ($name in @('cRead','cWrite','dRead','dWrite')) {
             $v = Get-Variable -Name $name -ValueOnly
             if ($v -is [double] -or $v -is [int]) { Set-Variable -Name $name -Value ([math]::Round($v / 1MB, 2)) }
